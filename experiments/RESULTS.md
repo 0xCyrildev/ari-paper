@@ -17,7 +17,7 @@ changed between sessions).
 | E-02 | Signer distrusts self-reported ticket clock | **DONE 2026-12-22 — 6/6, rc=0, through `startSigner`** |
 | E-03 | A limit cannot be double-settled by two concurrent requests — and the reservation/settlement races hold at the privilege the service actually holds (`ari_app`), not only as table owner (answers test-inventory vii's wrong-privilege gap) | **DONE 2026-12-22 — 10/10, rc=0, both lines of defence measured** |
 | E-04 | A re-encoded payload does not inherit the sealed digest | **DONE 2026-12-22 — Part B enforced; 21/21 across three vectors, rc=0** |
-| E-05 | Calldata encoder refuses the top of the range, not just negatives | pending |
+| E-05 | Calldata encoder refuses the top of the range, not just negatives | **DONE 2026-12-22 — 9/9, rc=0, boundary re-derived against `cast` and `anvil`** |
 | E-06 | RLP long-form boundaries against an independent oracle | pending |
 | E-07 | An approval is bound to the policy version that produced it | pending |
 | E-08 | Expiry/revocation judgements are made by the database | pending |
@@ -491,3 +491,126 @@ the gate now exists at the role the service runs as.
 - **Cross-org concurrency is not exercised**: counters are keyed per `(org, agent, window,
   dimension)` and RLS scopes every statement, so two orgs cannot share a counter by construction —
   asserted by design, not measured here.
+
+---
+
+## E-05 — the encoder's upper boundary, re-derived against `cast` and `anvil`
+
+**Property.** An amount is an unbounded non-negative bigint by design, so the reach of "the amount
+must fit a uint256 word" is a caller's. C11 recorded the historical failure: `pad32` pads and never
+truncates, so an amount of 2^256 produced a **68.5-byte** calldata — 65-digit word, odd-length hex,
+and a node answer about it indistinguishable from a real revert, which is an encoder defect reported
+as a fact about the chain. The suite asserts the boundary at point values (including byte-matching
+`cast` at `type(uint256).max`). This experiment *re-derives* it: sweeps the neighbourhood of the
+boundary in **both** encoders, checks every accepted value against an independent oracle, proves the
+mechanical reason the boundary sits exactly at 2^256, and walks the same "top of the range" question
+across the encoder's other numeric field and the other plane.
+
+**Threat and attacker capability.** A caller who can name any non-negative amount (`amount.raw` is
+unbounded by schema) or any hex calldata for a `contract_call` — i.e. an ordinary agent request, no
+privileges beyond submitting a candidate.
+
+**Initial state.** No database, no network beyond localhost. `cast` 1.8.1 (foundry) as the independent
+oracle; `anvil` 1.8.1 on `127.0.0.1:9547`, fresh (no code at the token address), spawned and killed
+by the script; `WALLET` is anvil's prefunded account #0. The sweep set: both negatives (−2, −1),
+zero, one, two, both edges of the top word (2^255−1, 2^255, 2^256−2, 2^256−1), and four ways past
+the top (2^256, 2^256+1, 2^256+2^255, 2^300, 2^512 — 14 points, 7 in range). Node v24.18.0,
+`~/Ari` @ `9e715b3`, 2026-12-22.
+
+**Procedure and results.** `node --import tsx scripts/e05-encoder-boundary.mts`, **rc=0, 9/9**:
+
+| # | Case | Expected | Actual | Verdict |
+|---|---|---|---|---|
+| 1 | 14-point sweep, `uint256Hex`/`encodeTransfer` | accept exactly the 7 in-range points | accept `["0","1","2","2^255−1","2^255","2^256−2","2^256−1"]`, refuse the 7 outside | **PASS** |
+| 2 | `@ari/chain-evm`'s encoder, same sweep | same partition, byte-equal on accepts | same 7, refuse 7, `drift []` | **PASS** |
+| 3 | `cast calldata` oracle | byte-equality at all 7; cast refuses 2^256 | `7/7 match`; cast at 2^256: non-zero exit, `parser error` | **PASS** |
+| 4 | shape of every accepted encoding | 138 chars (68 bytes), even, round-trips | `7/7 well-shaped` | **PASS** |
+| 5 | mechanics of the boundary | 2^256 word 65 digits → 137 assembled (odd, 68.5 bytes); max 64 → 136 (68); accept⟺ fits 64 digits | `137 digits (odd=true) … 136 digits; boundary re-derived over sweep=true` | **PASS** |
+| 6 | layering: schema vs encoder | schema refuses −1, lets 2^256 through; encoder refuses both (and a schema-bypassing negative) | `parse(-1)=refused, parse(2^256)=accepted, encoder(top)=VALUE_NOT_UINT256, encoder(bypass negative)=VALUE_NOT_UINT256` | **PASS** |
+| 7 | anvil control | a well-formed `eth_call` answers | `result=0x` | **PASS** |
+| 8 | `contract_call.value` at 2^256 | emitted by the encoder; node refuses the 65-digit quantity; 1 wei from a funded account answers | `emitted 67 chars (0x1000000000…); node: error -32602: invalid value: string "0x1000…"; node at 0x1: result=0x` | **PASS** |
+| 9 | odd calldata `0x123` | schema passes, simulation emits, construction throws, node refuses | `schema=passed; simulation=emitted 13 chars (odd); construction=THREW: hex calldata has an odd number of digits; node=error -32602` | **PASS** |
+
+**What the sweep adds over the suite's point tests.** The suite asserts −1, 2^256 and `UINT256_MAX`
+individually; the sweep asserts the *partition* — seven accept, seven refuse, nothing in between —
+and case 2 asserts the two encoders take the *same* partition with byte-equal output on every
+accept, which is the T10 drift guard (one simulated payment, one signed payment) re-derived at the
+boundary rather than at the suite's three fixtures. Case 3 puts an oracle that is not this
+repository's reasoning under every accepted point: `cast` byte-equals all seven and *itself* refuses
+2^256 with a parser error, so the boundary is not an ari-specific idea. Case 5 re-derives the
+*reason*: the guard accepts exactly the values whose hex fits 64 digits, and without it the
+assembled calldata for 2^256 is 137 digits — odd, 68.5 bytes — which is C11 reproduced
+mechanically without triggering it.
+
+**Case 6 shows where each refusal lives.** The schema refuses the negative (`RawBigInt`'s `^\d+$`,
+then `min(0n)`) and *lets 2^256 through* (no max — by design, `amount.raw` is unbounded); the
+encoder refuses that one layer down with `VALUE_NOT_UINT256`. So "not just negatives" is literally
+the architecture: negatives stop at the parser, the top of the range stops at the encoder, and a
+negative injected past the parser is refused at the encoder too (defence in depth, measured by
+construction — the schema-bypassing candidate).
+
+**Two observations from the boundary walk, both classified as observations, not defects.**
+
+1. **`contract_call.value` has no encoder bound (case 8).** `encodeCall` emits `0x` + 65 hex
+   digits for 2^256 without complaint; the node refuses it as an invalid param (`-32602`), while
+   1 wei from a funded account answers — so the format refusal is the node's, not the encoder's.
+   Nothing signable is affected: `evmCallFieldsFor` refuses **all** nonzero contract value
+   (`AUTHORITY_EXERCISED`, no policy bound exists on native value), so the only path where the
+   emitted value could become a signed transaction is closed upstream. How the simulation plane
+   would classify the node's `-32602` is *read*, not executed: `describeError` maps an `RpcFailure`
+   with no revert data and a message containing neither "revert" nor "gas" to `RPC_ERROR` — "we
+   have no answer", never "the chain said no" — and `RpcFailure` is not exported, so that branch
+   cannot be driven from outside the package. Stated as read-derived rather than measured.
+2. **The planes disagree on odd calldata (case 9).** For `calldata: 0x123` the schema passes
+   (its regex has no even-length rule), the simulation encoder emits it (`0x095ea7b3123`,
+   13 chars — odd), the construction encoder **throws** (`hex calldata has an odd number of
+   digits`, via `hexToBytes` at `construct.ts:87`), and the node refuses the emitted bytes
+   (`-32602 invalid value`). So a candidate that can be simulated can never be signed. Nothing
+   false reaches a user — the node's refusal becomes *unavailable*, not a chain fact, and the
+   signing path is closed — but the two planes do not agree on what "encodable" means, and
+   `evmCallFieldsFor`'s throw escapes its own `CallFieldsResult` type (fail-closed, but by
+   exception rather than by result). Observation, not a boundary violation: recorded because a
+   future caller that catches the throw and soft-fails it, or a simulation path that starts
+   treating node refusals as answers, would change the classification.
+
+**Three script errors, each producing a wrong answer that looked like a result.** (1) The
+`value` control initially ran without a `from`: anvil answered `-32003 insufficient funds` for the
+default zero address — a *balance* answer where a *format* answer was the point — and the row
+failed on the control rather than on the thing under test. Fixed by sending from anvil's prefunded
+account #0. (2) The first version typed `relrowsecurity`… no — that was E-03; the second here: the
+first sweep draft compared the encoder against a restatement of its own guard (`v < 2^256`), which
+would have proved nothing; it now compares against the independent mechanical rule "hex fits 64
+digits" and asserts the two agree over the whole sweep. (3) `@ari/simulation`'s index does not
+re-export `encoding.js`, so the first import failed at typecheck — path import, the pattern the
+suite's own drift-guard header already explains.
+
+**Implementation.** `scripts/e05-encoder-boundary.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `9e715b3`):
+`pnpm typecheck` RC=0 (0 errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0**.
+
+**Verdict.** PASS — the encoder refuses exactly [0, 2^256−1] over the swept neighbourhood, both
+encoders agree byte-for-byte where both accept, `cast` confirms every accepted point and refuses
+the top itself, every accepted encoding is well-shaped and round-trips, and the mechanical reason
+for the boundary is reproduced rather than asserted. The two adjacent fields' behaviours are
+recorded as observations with their classification and its basis.
+
+**Residual limits.**
+- **A sweep is not a proof.** 14 points around the boundary; the rule they agree with is simple
+  enough to eyeball (`v.toString(16).length ≤ 64`), but no claim here covers `uint256Hex` for all
+  2^256 inputs — the mechanical argument in case 5 does, and it is an argument, not an execution.
+- **`cast` is the only external oracle for encoding.** One tool, one version (1.8.1); its refusal
+  at 2^256 is a parser error, which agrees with the guard but is a different implementation's idea.
+- **anvil, not a mainnet node.** The `-32602` verbatim answers are anvil 1.8.1's; another client
+  may word or code the refusal differently. The public-gateway measurements [2026-09-29] are why
+  this is not run against a public endpoint.
+- **The `describeError` classification for case 8 is read-derived**, stated as such: `RpcFailure`
+  is package-internal, so the mapping from anvil's `-32602` to `RPC_ERROR` was established by
+  reading `evm.ts:109-160`, not by executing it.
+- **Odd calldata's full path is not traced.** Case 9 establishes what each plane does at its own
+  boundary; it does not run an odd-calldata candidate through the whole pipeline (policy →
+  simulation → authorize → sign) to watch where it stops.
+- **`contract_call.value` at the signing path is refused for *any* nonzero value**, so the
+  top-of-range question there is moot by construction — but that also means no measurement here
+  covers a value-carrying EVM envelope's RLP encoding (E-06's territory, still pending).

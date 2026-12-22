@@ -467,6 +467,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e04-part-b.mts   # E-04: 21/21 expectations, no database
   node --import tsx scripts/e02-signer-clock.mts  # E-02: 6/6 expectations, uses the database above
   node --import tsx scripts/e03-double-settle.mts  # E-03: 10/10 expectations, uses the database above
+  node --import tsx scripts/e05-encoder-boundary.mts  # E-05: 9/9 expectations, spawns its own anvil
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -504,9 +505,9 @@ Node 26.3.0, vitest 5.0.1, PostgreSQL 18 (psql client 18.4) in a container on 12
 anvil 1.8.1 (suite-managed on 127.0.0.1:8561). Tree: `feat/chain-binding` at `7af604a` plus the changes
 in §9; `main` at `a81111f` measured as the control. One working session, 2026-11-01.
 
-A second session, 2026-12-22, on the same branch at `d5f61f4`→`46f27f8`, produced Part B, E-04, E-02
-and E-03 (§9.1, §9.6, §9.8, §9.9). Same toolchain except Node v24.18.0 — the box changed between
-sessions, and the counts below are re-measured rather than inherited from the first one.
+A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produced Part B, E-04, E-02,
+E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
+between sessions, and the counts below are re-measured rather than inherited from the first one.
 
 8.3 Attack families and their state
 
@@ -728,6 +729,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e04-part-b.mts        → 21/21 expectations, rc=0
   node --import tsx scripts/e02-signer-clock.mts  → 6/6 expectations, rc=0   [uses the database above]
   node --import tsx scripts/e03-double-settle.mts → 10/10 expectations, rc=0 [uses the database above]
+  node --import tsx scripts/e05-encoder-boundary.mts → 9/9 expectations, rc=0 [cast + its own anvil]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -844,6 +846,65 @@ it. Fifteen seeded schedules are replayable, not exhaustive. No crash mid-transa
 only, one box; cross-org concurrency is asserted by construction (counters are per-org, RLS scopes
 every statement) rather than measured here. The suite's own gate still runs as owner: the gap is
 covered by the script, not closed in the suite.
+
+
+9.10 E-05 — the encoder's upper boundary, re-derived
+
+C11's defect: an amount of 2^256 produced a 68.5-byte calldata — `pad32` pads and never truncates,
+so the word came out 65 hex digits, the assembled string was odd-length, and the node's answer about
+it was indistinguishable from a real revert. An encoder defect reported as a fact about the chain.
+The suite asserts the boundary at point values, including byte-matching `cast` at
+`type(uint256).max`. `scripts/e05-encoder-boundary.mts` re-derives it instead of re-asserting it —
+**9/9, rc=0**:
+
+  - a 14-point sweep (both negatives, both edges, four ways past the top): `uint256Hex` and
+    `encodeTransfer` accept exactly [0, 2^256−1] and refuse the seven outside;
+  - `@ari/chain-evm`'s encoder takes the *same* partition, byte-equal on every accept — the T10
+    drift guard (one simulated payment, one signed payment) re-derived at the boundary rather than
+    at the suite's three fixtures;
+  - the independent oracle: `cast calldata` byte-equals all seven accepted points, and `cast`
+    itself refuses 2^256 with a parser error — the boundary is not an ari-specific idea;
+  - shape: every accepted encoding is 138 chars (68 bytes), even-length, and decodes back to the
+    recipient and amount it was built from;
+  - mechanics: without the guard the top amount assembles to 137 digits (odd — 68.5 bytes) while
+    the max assembles to 136 (68 bytes), and the encoder's accept set matches the independent rule
+    "hex fits a 64-digit word" across the whole sweep — C11 reproduced without triggering it;
+  - layers: the schema refuses −1 and *lets 2^256 through* (by design — `amount.raw` is unbounded),
+    and the encoder refuses that one layer down with `VALUE_NOT_UINT256`; a negative injected past
+    the parser is refused at the encoder too. "Not just negatives" is the architecture: negatives
+    stop at the parser, the top of the range stops at the encoder.
+
+Two observations come out of walking the same question across the encoder's other surfaces. Neither
+is a boundary violation; both are recorded because their classification would change if someone
+moved a line.
+
+1. **`contract_call.value` has no encoder bound.** `encodeCall` emits `0x` + 65 hex digits for
+   2^256 without complaint; a fresh anvil refuses it as an invalid param (`-32602`) while 1 wei
+   from a funded account answers. Nothing signable is affected — `evmCallFieldsFor` refuses *all*
+   nonzero contract value (`AUTHORITY_EXERCISED`: no policy bound exists on native value) — so the
+   emitted value can never reach a signed transaction. How the simulation plane would classify the
+   node's `-32602` is **read, not executed**: `describeError` maps an `RpcFailure` with no revert
+   data and a message containing neither "revert" nor "gas" to `RPC_ERROR` — "we have no answer",
+   never "the chain said no" — and `RpcFailure` is not exported, so that branch cannot be driven
+   from outside the package.
+2. **The planes disagree on odd calldata.** For `calldata: 0x123` the schema passes (its regex has
+   no even-length rule), the simulation encoder emits it (13 chars — odd), the construction encoder
+   **throws** (`hex calldata has an odd number of digits`), and the node refuses the emitted bytes
+   (`-32602`). So a candidate that can be simulated can never be signed. Nothing false reaches a
+   user — the node's refusal becomes *unavailable*, not a chain fact — but the two planes do not
+   agree on what "encodable" means, and the construction throw escapes its own `CallFieldsResult`
+   type (fail-closed, but by exception rather than by result).
+
+One script error, recorded: the `value` control initially ran without a `from`, so anvil answered
+`-32003 insufficient funds` for the default zero address — a balance answer where a format answer
+was the point — and the row failed on the control rather than on the thing under test.
+
+Limits. A sweep is not a proof: 14 points, with the mechanical argument in the mechanics case doing
+the work the points cannot (an argument, not an execution). `cast` 1.8.1 is the only external
+encoding oracle. The node answers are anvil 1.8.1's, not a mainnet client's — the public-gateway
+measurements [2026-09-29] are why this is not run against a public endpoint. The `describeError`
+classification above is read-derived. And no case runs an odd-calldata candidate through the whole
+pipeline to watch where it stops.
 
 
 --------------------------------------------------------------------------------
