@@ -45,7 +45,7 @@ the commit hash and the command, never a literal count, and never a number carri
 | (iv) expiry judged by the signer's own clock | **YES — measured 2026-12-22 (E-02), still not a suite test.** `scripts/e02-signer-clock.mts` boots `startSigner` (the shipped composition root) against the suite database: `deps.nowMs` tracks wall time (two reads 42 ms apart, drift ≤ 44 ms), an expired ticket through `signer.handle` → `TICKET_EXPIRED` with the row left unredeemed, a ticket issued 60 s ahead → refused with the skew detail, a valid ticket → 202 with its own id, and the inversion — same expired ticket, `nowMs = expiresAtMs − 1` — signs, so the refusal is the clock's. **Still true:** every suite test injects `nowMs: () => NOW`, and no test boots `startSigner`, so a regression of `main.ts:166` to a frozen clock would pass `pnpm test:security` and fail only the script. |
 | (v) ticket immutability, incl. as `ari_app` | **YES** — `decisions.test.ts:308-407`, incl. `:366` under the app role and a positive control at `:382` |
 | (vi) limits bound *settled* money | **YES at the ledger** (`reservations.test.ts:426-452`, `:495`); **not as an engine property** — `authorize.ts:245` (`reserved+settled`) only reached indirectly via `pipeline.test.ts:777-795` |
-| (vii) concurrent reservations cannot both fit | **YES but wrong privilege** — `reservations.test.ts:90` and `:129` run through `withTransaction(pool,…)` = role **`ari`**, the *table owner*, while the file's own header (`:34-42`) says owner-role tests make a class of bug invisible. Only `:371-470` use `asApp` |
+| (vii) concurrent reservations cannot both fit | **YES at both privileges — measured by E-03, 2026-12-22.** The suite's gate still runs as owner (`reservations.test.ts:90` and `:129` through `withTransaction(pool,…)` = role `ari`), but `scripts/e03-double-settle.mts` now runs the same claims at **`ari_app` with RLS active**: the brief's example and a *seeded* randomised schedule (seed 20261222, 15 runs) with the advisory lock removed (the SQL guard alone), and the production `asTenant` shape with it — plus double-settle proper (two concurrent settles of one hold; duplicate delivery of a daily+monthly request), which no suite test drives concurrently. 10/10, rc=0 |
 | (viii) DB-enforced quorum, no self-approval | **YES** — `approvals.test.ts:127,147,167,360`; T19 at `:221` and `immutability.test.ts:303` with a peer control at `:331` |
 | (ix) approval token never reaches the agent | **THIN** — `api.test.ts:1165-1198`; the load-bearing line is `:1194`. `:1197` is tautological (below) |
 | (x) RLS isolates tenants | **YES** — `schema.test.ts:88-166` (catalogue, incl. `USING(true)` hunt), `:261` (0 unscoped / 1 own / 0 other), `api.test.ts:755-774` (unprivileged role, DELETE denied), `identity.test.ts:353,430`, `approvals.test.ts:352` |
@@ -97,8 +97,11 @@ remains asserted against a mock provider, a test-injected clock and an in-memory
    not": E-11 (delete an audit run as owner, then verify) — **DONE 2026-11-01**, E-02 (signer clock at
    runtime, through `startSigner`) — **DONE 2026-12-22, 6/6**, E-04 (ticket minted from constructed bytes;
    digest equality with the bound `signing_digest`) — **DONE 2026-12-22, 21/21**, and the owner-vs-`ari_app`
-   privilege split for (vii) — pending (E-03). Only (i) remains unmeasured.
+   privilege split for (vii) — **DONE 2026-12-22, 10/10 (E-03)**, which also measured double-settle
+   concurrently for the first time. Only (i) remains unmeasured.
 3. Property tests cannot be cited as evidence without a seed. Either add fixed seeds or report them as
-   non-reproducible — the brief demanded reproducible seeds, and today the repo has none.
+   non-reproducible — the brief demanded reproducible seeds, and today the repo has none. *Partially
+   addressed 2026-12-22:* E-03's schedule run pins `seed: 20261222` and reports counterexamples with
+   it; the suite's own `fc.assert` sites are still unseeded.
 4. Broad-rejection regexes mean several "refusal" results in §9 are *not* attributable to a specific guard
    until tightened. Tighten them as part of E-04 rather than quoting them as-is.

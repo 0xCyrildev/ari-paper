@@ -15,7 +15,7 @@ changed between sessions).
 |---|---|---|
 | E-01 | Ticket-to-bytes binding is a database fact, not only a type | **DONE — defect found and fixed** |
 | E-02 | Signer distrusts self-reported ticket clock | **DONE 2026-12-22 — 6/6, rc=0, through `startSigner`** |
-| E-03 | A limit cannot be double-settled by two concurrent requests — and the reservation/settlement races hold at the privilege the service actually holds (`ari_app`), not only as table owner (answers test-inventory vii's wrong-privilege gap) | pending |
+| E-03 | A limit cannot be double-settled by two concurrent requests — and the reservation/settlement races hold at the privilege the service actually holds (`ari_app`), not only as table owner (answers test-inventory vii's wrong-privilege gap) | **DONE 2026-12-22 — 10/10, rc=0, both lines of defence measured** |
 | E-04 | A re-encoded payload does not inherit the sealed digest | **DONE 2026-12-22 — Part B enforced; 21/21 across three vectors, rc=0** |
 | E-05 | Calldata encoder refuses the top of the range, not just negatives | pending |
 | E-06 | RLP long-form boundaries against an independent oracle | pending |
@@ -386,3 +386,108 @@ clock is the only thing changed.
   `ticket.test.ts` covers adjacent fixed-clock cases.
 - **Still a mock provider**, and the socket itself was not used: cases go through `signer.handle`, not
   HTTP. The clock lives in `deps`, which both paths share, but the transport is unmeasured here.
+
+---
+
+## E-03 — double-settle, and the concurrency gate at the privilege the service holds
+
+**Property.** Two claims, neither of which the suite establishes as run.
+(a) *Double-settle*: `settle` CASes on `status = 'HELD'`, but every suite test settles sequentially —
+nothing drove two settles of one hold (or two deliveries of one request) concurrently, which is the
+shape a duplicate delivery or a retry after a lost response produces.
+(b) *Property (vii) at the right privilege*: the suite's concurrency gate — the brief's two-$4,000
+example (`reservations.test.ts:90`) and the randomised schedule (`:129`) — runs through
+`withTransaction(pool, …)`, role `ari`, the table owner, outside both the grants and row security.
+The file's own header says an owner is blind to a class of bug and names the instance: the over-limit
+path deleted its own idempotency claim while every test was green.
+
+**Two lines of defence, measured one at a time.** Reading the source first changed the design: every
+production money transaction runs through `asTenant`, which takes
+`pg_advisory_xact_lock(hashtextextended(orgId))` as its **first statement** and holds it to commit
+(`packages/identity/src/tenant.ts:97`), so same-org transactions cannot overlap at all. That gives
+two independent mechanisms in front of the counter:
+
+1. **the advisory lock** — the production shape (cases 9–10);
+2. **the SQL guard alone** — the counter's `current_reserved + settled + $5 <= max` single-statement
+   check-and-increment, the reservation status CAS, and RLS, with the advisory lock **removed**
+   (cases 3–8). This is not a production path; it is the shape that answers "if line 1 were gone,
+   does line 2 hold?", which is what the suite's owner-role gate cannot answer because an owner
+   bypasses the RLS half of line 2 as well.
+
+**Threat and attacker capability.** A caller who can issue concurrent authorization requests —
+legitimately or by replaying a delivery — against a window with room for one. No key theft, no
+malicious insider: the worst case is ordinary concurrency plus a duplicate delivery.
+
+**Initial state.** A pool opened with `-c role=ari_app` the way `ari-api` opens its own (role
+asserted at connect), 16 connections, row security on `ari.reservations` verified live
+(`relrowsecurity = true`), a fresh org per case, `READ COMMITTED`. The *raw* shape is an
+`ari_app` transaction that sets `ari.org_id` exactly as `asTenant` does and takes no lock. The
+*production* shape is `asTenant` itself. Node v24.18.0, `~/Ari` @ `46f27f8`, 2026-12-22.
+
+**Procedure and results.** `node --import tsx scripts/e03-double-settle.mts`, **rc=0, 10/10**:
+
+| # | Case | Expected | Actual | Verdict |
+|---|---|---|---|---|
+| 1 | witness: `asTenant` shape | `role=ari_app`, tenant scope set | `role=ari_app, ari.org_id=org_01a29e8b-9e62…` | **PASS** |
+| 2 | witness: raw shape | same role, RLS on the money table | `role=ari_app, …, rls=true` | **PASS** |
+| 3 | brief's example, raw: two $4,000 vs $5,000 | one HELD, one refused, counter $4,000 | `["HELD","LIMIT_EXCEEDED"], held=4000000000, counter=4000000000` | **PASS** |
+| 4 | randomised schedule, raw, **seeded** | 15 schedules ≤ cap, held sum = counter, integrity | `15/15, max admitted 4977402830, integrity after each` (seed 20261222) | **PASS** |
+| 5 | one idempotency key, two concurrent raw claims | HELD + ALREADY_HELD, counted once | `["ALREADY_HELD","HELD"], counter=400000000` | **PASS** |
+| 6 | settle racing a new reserve near the cap, raw | $2,000 refused either way; final (0 parked, $4,000 settled) | `settle=SETTLED, reserve=LIMIT_EXCEEDED, counter=(0, 4000000000), integrity=true` | **PASS** |
+| 7 | two concurrent settles of one hold, raw | one SETTLED, one NOT_HELD, counted once | `["NOT_HELD","SETTLED"], (0, 700000000, settledRequests 1), integrity=true` | **PASS** |
+| 8 | duplicate delivery, raw: two `settleForRequest`, daily+monthly | $1,000 moved once, counters exact | `moved total=1000000000, loser moved=0 after seeing 2 HELD row(s)` | **PASS** |
+| 9 | duplicate delivery through `asTenant` | $1,000 moved once, counters exact | `moved total=1000000000, loser moved=0 after seeing 0 HELD row(s)` | **PASS** |
+| 10 | concurrent over-cap reserves through `asTenant` | one HELD, one refused, critical sections disjoint | `["HELD","LIMIT_EXCEEDED"], intervals [..207264] vs [..207303] disjoint=true` | **PASS** |
+
+**The two duplicate-delivery rows are the experiment's point.** Same money, same function, two
+shapes: the raw loser *saw* 2 HELD rows and lost the status CAS (line 2 deciding alone); the
+`asTenant` loser saw **0** rows because the advisory lock had already serialised it before it read
+(line 1 deciding first, line 2 never consulted). Case 10 measures line 1 directly — the two critical
+sections' wall-clock intervals do not overlap. Case 6 is the concurrency form of the latent money bug
+the reservations header records (cap checked against parked money only): under *either*
+serialisation the $2,000 is refused, because `current_reserved + settled` binds either way.
+
+**Case 4 is reproducible where the suite is not.** The suite's `fc.assert` sites carry no seed
+(test-inventory (b)) — a failing schedule cannot be replayed. This run pins `seed: 20261222`,
+`numRuns: 15`, and reports the counterexample with its seed on failure.
+
+**Three script errors, each of which produced a wrong answer that looked like a result.**
+(1) A window key of `'sched'` violated `014`'s `reservations_window_matches_dimension` — `daily*`
+keys must match `YYYY-MM-DD`. The first version's case 4 caught the constraint error inside
+`fc.assert` and recorded a FAIL whose message named the seed rather than the real cause, while case
+8 crashed on `'dup'`. (2) The raw witness typed `relrowsecurity` as a string; `pg` returns a
+boolean, so `=== 'true'` failed against a correct database. (3) The duplicate-delivery fixture
+settled by a `requestId` the holds never carried — `reserveInput` generated its own — so both
+deliveries found 0 rows and "moved total=0" read like a double-settle refusal instead of a fixture
+bug. All three are fixed; (1) and (3) are the kind that pass review if you only read the numbers.
+
+**Implementation.** `scripts/e03-double-settle.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `46f27f8`):
+`pnpm typecheck` RC=0 (0 errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0**.
+
+**Verdict.** PASS — the money moves once under a direct double-settle, under a duplicate delivery of
+a two-window request, and under a settle racing a new reserve; the cap holds over seeded randomised
+schedules at `ari_app` with RLS active and no advisory lock; and the production shape's advisory
+lock is observed to serialise same-org critical sections. Property (vii)'s privilege gap is closed:
+the gate now exists at the role the service runs as.
+
+**Residual limits.**
+- **The raw shape is a probe, not a path.** No production code runs a money transaction without
+  `asTenant`; cases 3–8 measure the second line of defence deliberately, and their passing says
+  nothing about the lock's own failure modes (a lock that is simply not taken because someone
+  bypasses `asTenant` is exactly what case 10's witness cannot detect — the witness asserts the
+  lock's *effect* for this call, not for every caller).
+- **Finite schedules.** 15 seeded runs of 8–12 concurrent requests, not an exhaustive schedule
+  space; the seed makes runs replayable, not complete.
+- **No crash mid-transaction.** A process that dies between claim and capacity leaves a `PENDING`
+  row the reclaim path reuses; that path exists and is tested sequentially, but no case here kills a
+  transaction mid-flight to watch two survivors race it.
+- **READ COMMITTED only**, single box, one Postgres. `SERIALIZABLE` is not used and not measured.
+- **The loser's `rows` observation (case 8: 2, case 9: 0) is timing-shaped** — under a different
+  schedule the raw loser could also see 0 rows. The invariant asserted is the money (moved once,
+  counters exact); the row counts are evidence about *which* mechanism decided, not a stable output.
+- **Cross-org concurrency is not exercised**: counters are keyed per `(org, agent, window,
+  dimension)` and RLS scopes every statement, so two orgs cannot share a counter by construction —
+  asserted by design, not measured here.

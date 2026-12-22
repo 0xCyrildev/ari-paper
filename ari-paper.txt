@@ -466,6 +466,7 @@ explaining why it is not needed where both sides computed the value themselves �
   pnpm seed                          # operator + approver credentials for a fresh ledger
   node --import tsx scripts/e04-part-b.mts   # E-04: 21/21 expectations, no database
   node --import tsx scripts/e02-signer-clock.mts  # E-02: 6/6 expectations, uses the database above
+  node --import tsx scripts/e03-double-settle.mts  # E-03: 10/10 expectations, uses the database above
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -503,9 +504,9 @@ Node 26.3.0, vitest 5.0.1, PostgreSQL 18 (psql client 18.4) in a container on 12
 anvil 1.8.1 (suite-managed on 127.0.0.1:8561). Tree: `feat/chain-binding` at `7af604a` plus the changes
 in §9; `main` at `a81111f` measured as the control. One working session, 2026-11-01.
 
-A second session, 2026-12-22, on the same branch at `d5f61f4`→`7cf527b`, produced Part B and E-04
-(§9.1, §9.6). Same toolchain except Node v24.18.0 — the box changed between sessions, and the counts
-below are re-measured rather than inherited from the first one.
+A second session, 2026-12-22, on the same branch at `d5f61f4`→`46f27f8`, produced Part B, E-04, E-02
+and E-03 (§9.1, §9.6, §9.8, §9.9). Same toolchain except Node v24.18.0 — the box changed between
+sessions, and the counts below are re-measured rather than inherited from the first one.
 
 8.3 Attack families and their state
 
@@ -726,6 +727,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   psql -v ON_ERROR_STOP=1 -f migrations/019_the_ticket_carries_the_bytes.sql × 2 → RC=0
   node --import tsx scripts/e04-part-b.mts        → 21/21 expectations, rc=0
   node --import tsx scripts/e02-signer-clock.mts  → 6/6 expectations, rc=0   [uses the database above]
+  node --import tsx scripts/e03-double-settle.mts → 10/10 expectations, rc=0 [uses the database above]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -796,6 +798,54 @@ provider, and the cases go through the handler rather than the HTTP socket — t
 which both paths share, but the transport is unmeasured here.
 
 
+9.9 E-03 — the money moves once, measured at the privilege the service holds
+
+Two claims the suite did not establish. Nothing drove two settles of one hold concurrently — every
+suite test settles sequentially — and the suite's concurrency gate (the brief's two-$4,000 example,
+the randomised schedule) ran as the table owner, outside the grants and row security that the file's
+own header calls "an entire class of bug" made invisible.
+
+Reading the source first changed the design. Every production money transaction runs through
+`asTenant`, which takes `pg_advisory_xact_lock(orgId)` as its first statement and holds it to commit
+(`packages/identity/src/tenant.ts:97`), so same-org transactions cannot overlap at all. That is two
+independent mechanisms in front of the counter, and `scripts/e03-double-settle.mts` measures each with
+the other held constant — **10/10, rc=0**, every case as `ari_app` with row security verified on the
+money table:
+
+  - **the SQL guard alone** (tenant scope set exactly as `asTenant` sets it, advisory lock removed):
+    the brief's example admits exactly one of two $4,000 requests against a $5,000 cap; 15 randomised
+    schedules of 8–12 concurrent requests — seed 20261222, so a failure replays, which the suite's
+    unseeded `fc.assert` sites cannot claim — never exceed the cap, with the held sum equal to the
+    counter and integrity holding after every run;
+  - **the double-settle proper**: two concurrent settles of one hold → one `SETTLED`, one `NOT_HELD`,
+    counted once; two concurrent `settleForRequest` on one request's daily+monthly holds → $1,000
+    moved exactly once; a settle racing a new reserve near the cap → the $2,000 refused under *either*
+    serialisation, which is the latent money bug from the reservations header (cap checked against
+    parked money only) in its concurrent form;
+  - **one idempotency key raced** → `HELD` + `ALREADY_HELD`, the amount counted once;
+  - **the production shape**: the same duplicate delivery through `asTenant` moves $1,000 once, and
+    two concurrent over-cap reserves have disjoint critical sections — the advisory lock itself,
+    measured rather than asserted.
+
+The two duplicate-delivery rows are the experiment's point. Same money, same function: the raw loser
+*saw* 2 HELD rows and lost the status CAS; the `asTenant` loser saw **0**, because the lock had
+already serialised it before it read. Two different mechanisms deciding the same invariant — which is
+what "the invariant holds" has to mean if either mechanism can be removed.
+
+Three script errors are recorded in the results file because each produced a wrong answer that looked
+like a result: a window key that violated `014`'s `reservations_window_matches_dimension` (caught
+inside `fc.assert` and reported against the seed instead of its real cause), a `relrowsecurity` column
+typed as string when `pg` returns a boolean, and a fixture that settled by a `requestId` its holds
+never carried, so both deliveries found nothing and "moved total=0" read like a refusal.
+
+Limits. The raw shape is a probe, not a production path — no code runs a money transaction without
+`asTenant`, and case 10's witness asserts the lock's effect for that call, not that every caller takes
+it. Fifteen seeded schedules are replayable, not exhaustive. No crash mid-transaction, READ COMMITTED
+only, one box; cross-org concurrency is asserted by construction (counters are per-org, RLS scopes
+every statement) rather than measured here. The suite's own gate still runs as owner: the gap is
+covered by the script, not closed in the suite.
+
+
 --------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
@@ -829,7 +879,10 @@ get this wrong quietly", it is because of this layer.
 
 It cost three things, all visible in §9. Three-valued logic and its interaction with constraints — the semantics Codd objected to in the first place [25]; the
 fact that owners bypass row security unless forced [23], which turns "we set the role at connect time"
-into a load-bearing deployment rule rather than a style choice; and the knowledge that DDL rights sit
+into a load-bearing deployment rule rather than a style choice — E-03 is that cost in miniature: the
+suite's concurrency gate was an owner test, blind to an RLS-shaped failure by construction, so the
+claim had to be re-measured at `ari_app` before the paper could say it holds at the role the service
+runs as (§9.9); and the knowledge that DDL rights sit
 outside every one of these guards, so the honest claim is "guards against mistakes and against the
 application's privileges", not "guards against the operator".
 
@@ -875,7 +928,12 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             21/21 over three vectors, plus the pipeline case);
                                             expiry judged on the runtime's own clock (E-02, §9.8 —
                                             measured by script through `startSigner`, not by a suite
-                                            test, which is stated rather than glossed).
+                                            test, which is stated rather than glossed);
+                                            the money moves once under concurrent double-settle and
+                                            duplicate delivery, and the cap holds at `ari_app` with
+                                            RLS (E-03, §9.9 — measured by script with the advisory
+                                            lock both removed and present; the suite's own gate still
+                                            runs as owner, stated rather than glossed).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's
