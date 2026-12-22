@@ -1,0 +1,1043 @@
+Securing Autonomous Financial Agents:
+A Policy-Enforced Authorization Architecture for Agent-Controlled Transactions
+
+A systems security research paper. Implementation: ari (https://github.com/0xCyrildev/Ari — private at
+the time of writing). Everything claimed here is tied to source, to a test, or to a measurement taken on
+the machine that runs it; §9 reports what was measured, §11 reports what was not.
+
+
+--------------------------------------------------------------------------------
+1. ABSTRACT
+--------------------------------------------------------------------------------
+
+Autonomous software agents are increasingly given the ability to move money. The naive implementation —
+a private key in an environment variable, a spending limit in the system prompt — grants the agent both
+the authority and the means, so any influence over the agent's input is influence over the wallet. This
+paper investigates a different arrangement: an agent may propose a payment but may not decide, and the
+component that decides holds no key.
+
+We present ari, a permission and authorization layer in which a deterministic compiled policy returns
+exactly one of ALLOW, REQUIRE_HUMAN_APPROVAL or DENY; the operation is committed to by a canonical digest
+derived inside the decision engine rather than accepted from the caller; a single-use, HMAC-sealed ticket
+crosses a process boundary to a signer that holds the key; and spending limits, ticket redemption, state
+transitions and tenant isolation are enforced as Postgres row state rather than as application logic.
+
+We evaluate it by attacking it. Over two working sessions on a live tree we executed adversarial
+experiments against the implementation and its database, and report the results rather than the design:
+four defects found (one in the schema guard that binds an authorization to the bytes a signature will
+cover, one in the audit trail's documented amendment path, one missing guard against a bulk-delete
+statement, and one at the signing boundary itself — the sealed chain digests were never checked against
+the bytes presented for signing), the remediations, and the regression tests written so each failure cannot
+return. The fourth was closed during the evaluation rather than before it, and §9.1 reports the gap and
+its measurement with a date. We also report what the existing 848-case suite does and does not prove —
+including that roughly 120 of its cases assert the behaviour of a mock, that no real signing device exists
+in the codebase, that no property test carries a seed, and that four properties concerning the signer's
+independent judgement were untested before this work, three of them now measured.
+
+The contribution is threefold: (1) an architecture and threat model for agent payment authority in which
+the requester is untrusted by construction; (2) empirical results, with reproduction commands, on whether
+those mechanisms hold under substitution, replay, concurrency and deletion attacks; (3) an honest
+measurement of the gap between the claimed boundary and the enforced one — including the finding that
+the strongest available statement was about the decision plane rather than the signature, and the
+re-measurement taken after the signing boundary was made to re-derive the bytes it signs (§9.1).
+
+
+--------------------------------------------------------------------------------
+2. INTRODUCTION
+--------------------------------------------------------------------------------
+
+2.1 The problem
+
+An LLM agent with a wallet fails in three ways, and only the third is usually treated as a bug.
+
+First, it is granted too much authority: a key in configuration and a limit expressed as text. Prompt
+injection is the canonical attack on such a system [1,2], and the OWASP guidance for large-language-model
+applications names the underlying condition directly — Excessive Agency [3], with agent-specific guidance
+following in the 2026 revision [4].
+
+Second, it participates in its own approval. If the credential that requests a payment can also confirm
+one, the human in the loop is an interface element rather than a control.
+
+Third, it is authorized for one operation and executes another. This is a substitution, not a jailbreak:
+the decision and the artifact are produced by different code paths, and nothing proves they describe the
+same payment. Hardy's confused deputy is the same shape observed forty years earlier [5] — a privileged
+program misled into misusing its own authority on behalf of an input it did not evaluate.
+
+2.2 The approach
+
+ari's answer is structural rather than behavioural. Nothing about the agent's disposition is trusted,
+because nothing downstream of the decision needs it to be honest:
+
+  • The agent proposes. A candidate transaction is parsed against a strict schema; money is a bigint and
+    the canonical encoder refuses a floating-point number outright.
+  • The policy engine decides, and commits. ALLOW / REQUIRE_HUMAN_APPROVAL / DENY are computed by a
+    deterministic kernel over a compiled policy; the kernel derives the operation's digest itself, so a
+    caller cannot present one artifact and be authorized against another.
+  • The boundary is a process boundary. A sealed single-use ticket is the only object that crosses to the
+    signer, which holds the key and re-derives what it can re-derive.
+  • Limits are rows. A reservation moves through a state machine in Postgres; settled money keeps bounding
+    the window; over-limit requests fail at the ledger, not in a cache.
+  • The trail is append-only where the writes happen. Triggers and grants, not application discipline,
+    enforce immutability; deletion and bulk truncation are refused at the database.
+
+The thesis this paper tests is that an agent can be given useful financial authority without being given
+cryptographic signing authority, and that the enforcement can be placed below the application where it is
+testable.
+
+2.3 What this paper claims and what it does not
+
+Claim: the mechanisms exist, are implemented, and were attacked; the attacks that succeeded are reported
+with their fixes; the property ari's own documentation calls Invariant 3 — that the signing boundary
+enforces the authorization against the chain artifact — was *reachable but not enforced* when this
+evaluation began, is enforced as of 2026-12-22, and §9.1 reports both halves: the measurement that
+established the gap and the measurement that closes it. A claim that changed during an evaluation is
+reported with its date rather than silently restated.
+
+Not claimed: production readiness. The deployed services sign with a mock provider; there is no real
+signing device integration in the repository; there has been no external security review; and the audit
+construction gives materially weaker tamper evidence than a transparency log [21].
+
+
+--------------------------------------------------------------------------------
+3. BACKGROUND AND RELATED WORK
+--------------------------------------------------------------------------------
+
+We group prior work by the control each provides, because "who authorizes a payment" has been answered
+four times in four different layers, and ari is a fifth placement.
+
+3.1 Delegation and scoped authority (web infrastructure)
+
+OAuth 2.0 [8] introduced scoped, short-lived delegation tokens; its 2025 best-current-practice update
+[9] recommends sender-constraining tokens precisely because a bearer token that leaks is authority that
+leaks. DPoP [11] and Token Binding [12] bind a token to a key or a transport so that presenting it proves
+possession. JSON Web Tokens [10] are the usual container, and their specification is explicit about the
+limits of that container: the `jti` claim only *can* be used to detect replay, and validation requirements
+are outside its scope. Kerberos made the clock a first-class problem earlier still, tolerating a bounded
+skew and thereby knowingly reopening a replay window [28].
+
+A sealed ticket is a token of this family. ari takes the format risk knowingly and moves the two
+properties that matter out of the format: single use lives in a database row that flips once, and expiry is
+judged by the same clock that stores the row.
+
+The tradition these protocols inherit is capability based authority, where the right to act travels with the object rather than with the identity [6]; ari's ticket is closer to a capability than to a bearer token precisely because it is useless once spent.
+
+3.2 Policy at the account layer (smart accounts)
+
+ERC-4337 [16] moves authorization on-chain: a `validateUserOp` hook in the account itself decides whether
+an operation is admissible, with time-bounded validity windows. The Safe ecosystem adds guards ("checks
+before and after a transaction") and modules implementing spending limits and allowlists [17]. This is the
+closest prior art to ari's gate, with two differences that matter for evaluation: enforcement happens on
+chain, per account, and the policy language is contract code rather than a compiled document evaluated off
+chain. Cross-chain agents — the case ari's adapter layer exists for — have no single on-chain place to
+gate.
+
+3.3 Intent and human-verifiable payloads
+
+EIP-712 [13] exists because signing opaque hex is signing blind; it defines typed structured hashing and
+states plainly that it "does not include replay protection". Google's Agent Payments Protocol [19]
+atttempts the same problem from the agent side with verifiable-credential mandates ("Intent to Pay"), as
+do x402 [18] and the Agentic Commerce Protocol [20] for negotiation and settlement. None of the three
+evaluates a spending policy or holds a key: they decide *what was agreed*, not *whether this agent may*.
+Ari's digest belongs to this lineage of making the commitment human-checkable, and its ticket belongs to
+the missing half — the single-use enforcement EIP-712 declines to define.
+
+3.4 Tamper evidence
+
+Certificate Transparency [21] is the reference design for "prove you did not remove history": an
+append-only Merkle tree, a signed tree head, inclusion proofs per entry, and consistency proofs between
+heads, with monitors that compare published heads so a truncated tree is visible to a third party.
+History trees [22] are the underlying data structure. Ari's audit trail is a far simpler object — a
+per-tenant SHA-256 hash chain with a cached head — and §9.4 measures exactly what it cannot see.
+
+3.5 Position
+
+Every individual mechanism has ancestry: canonical digests from EIP-712, single-use as a store property
+rather than a format property from the token literature, spending limits from smart-account guards,
+least-agency from OWASP, the confused-deputy framing from Hardy. What we did not find in the surveyed
+literature is this combination: a deterministic compiled policy placed between an agent and a key-holding
+process, whose limits, redemption, immutability and tenant isolation are all enforced as relational row
+state, evaluated off chain but bound to on-chain artifacts, and audited by a chain whose verifier admits
+its own ceiling in its output. We claim the placement and the substrate, not the primitives.
+
+
+--------------------------------------------------------------------------------
+4. PROBLEM DEFINITION AND THREAT MODEL
+--------------------------------------------------------------------------------
+
+4.1 System model
+
+  Participants        agent (untrusted, LLM-driven) · policy owner (human, configures limits) ·
+                      approver (human, satisfies escalations) · operator (deploys, reads trail)
+  Trust boundary      process boundary between the decision plane and the signer;
+                      role boundary between `ari_app` (application) and the table owner
+  Adversary model     (A1) the agent itself, under injection or in error;
+                      (A2) a compromised decision plane — correct code, wrong inputs;
+                      (A3) an application-role credential holder able to issue arbitrary SQL the role
+                          permits;
+                      (A4) an approver acting maliciously (insider);
+                      (A5) an actor with DDL or superuser rights (out of scope for every guard here,
+                          in scope for what the verifier can then see).
+
+Ari's own design documents label every requirement VERIFIED / DOC-ONLY / ASSUMED / NOT-FOUND, and we
+follow that convention in §11 rather than asserting a uniform confidence.
+
+4.2 Security properties
+
+  P1  Determinism      the same candidate under the same policy version yields the same decision.
+  P2  Operation        the decision is bound to a digest of the operation, derived inside the engine.
+     binding
+  P3  Authority        no path from agent input to signature without a decision; a ticket cannot exist
+     separation        without an ALLOW row behind it, enforced by trigger.
+  P4  Single use       one ticket yields at most one signature, across processes.
+  P5  Limit             settled and in-flight spend both consume the window; no concurrent pair may
+     integrity         exceed it.
+  P6  Approval         escalation requires quorum enforced by the database; an approver cannot approve
+     integrity         the widening of their own authority; the seal cannot reach the requester.
+  P7  Revocation       expiry and revocation are judged by the clock that stores the state.
+     and expiry
+  P8  Audit            edits and deletions are refused below the application; a removed run is detectable
+     integrity         by the verifier (and §9.4 gives the precise case where it is not).
+  P9  Isolation        no unprivileged connection holds a cross-tenant read on money-bearing rows.
+
+4.3 Threats mapped to mechanisms (the paper's organising table)
+
+  Threat                                   Mechanism                                        Property
+  ----------------------------------------------------------------------------------------
+  Injected instruction to overspend        compiled policy; agent cannot author limits      P1,P3
+  Caller-supplied digest (substitution)    digest derived in-kernel; DENY carries none      P2
+  Approve A, sign B                        ticket seals digest; §9.1 shows the byte         P2,P3
+                                           binding incomplete at the signer               P4
+  Replay a spent ticket                    one-way redemption in the row + trigger          P4
+  Two requests, one limit                  reservation state machine in Postgres            P5
+  Agent self-approves                      distinct credential types; approver route        P6
+                                           rejects the agent secret                        P6
+  Insider approver widens authority        quorum rows + no-self-approval constraint        P6
+  Slow/behind service clock                SQL predicates `… <= now()`                      P7
+  Silent history edit or bulk delete       row triggers, grants, statement guard            P8
+  Cross-tenant read                        RLS on every tenant table; derived org_id        P9
+  Deployment misconfiguration              mandatory chain config; refuse-to-start          P3
+
+4.4 Explicit non-goals
+
+Ari does not protect a compromised decision plane from itself: the plane can seal an ALLOW for anything it
+can construct. The signing boundary's independence is limited by what the signer re-derives, and §9.1
+measures that limit rather than asserting it. Availability, MEV, chain-level consensus failures and
+privacy of the ledger are out of scope.
+
+
+--------------------------------------------------------------------------------
+5. ARCHITECTURE
+--------------------------------------------------------------------------------
+
+5.1 Two planes and a boundary
+
+  ┌────────────────────── DECISION PLANE (ari-api) ──────────────────────┐
+  │ candidate ─▶ parse/strict schema ─▶ risk plane (advisory)             │
+  │            ─▶ compiled policy kernel: ALLOW | REQUIRE_HUMAN | DENY    │
+  │            ─▶ digest derived here (canon/v1)                          │
+  │            ─▶ reservation: claim → hold → settle | release | abandon  │
+  │            ─▶ ticket mint: seal(digest, amount, expiry, nonce, chain) │
+  └───────────────────────────────┬───────────────────────────────────────┘
+                                  │ single-use sealed ticket   ← only object to cross
+  ┌───────────────────────────────▼───────────────────────────────────────┐
+  │ SIGNING PLANE (ari-signer) — separate process, holds key material     │
+  │ open seal ─▶ TTL bound ─▶ clock-skew bound ─▶ expiry ─▶ wallet held    │
+  │ ─▶ digest match ─▶ redeem (one-way) ─▶ provider.createSigningRequest   │
+  └───────────────────────────────────────────────────────────────────────┘
+                                  │
+                     Postgres: rows, RLS, triggers, hash-chained audit
+
+  Diagrams are reproduced as text so they survive any editor; Mermaid sources are in
+  `~/research/ari-paper/figures/`.
+
+5.2 Why the boundary is a process and not a module
+
+The value of a second process is not cryptography — the HMAC key is deliberately shared with the decision
+plane, an asymmetric sealing scheme being an open design item — but *recomputation*. A second process that
+re-derives digests, holds its own record of what has been spent, and refuses wallets it does not
+recognise converts a class of logic bug in one plane into a refusal at the other. That argument holds only
+for what the signer actually recomputes; §9.1 measures the list — it found the chain bytes absent from it,
+and they were added to it on 2026-12-22.
+
+5.3 The database as the enforcement point
+
+Postgres is not a store here; it is the arbiter. Concretely: row-level security on every tenant-bearing
+table; refusal triggers (no ticket without an ALLOW; no lifecycle transition outside the machine; no edit
+or deletion of audit rows; no bulk truncate); column CHECKs that encode digests' grammars and the
+ticket's byte binding; and role separation enforced at connect time (`options: '-c role=ari_app'`), with
+both services refusing to start if the connection comes up as the table owner — because an owner sits
+outside row security and every `WHERE org_id = …` in the codebase would silently become the only thing
+between tenants. That last point is the documented Postgres behaviour that table owners normally bypass
+row security unless FORCE is set [23].
+
+5.4 Component map (as implemented)
+
+  @ari/schemas         wire grammars, the digest field allowlist, closed reason-code vocabulary
+  @ari/transaction-    canon/v1 canonical encoding + digest derivation and verification
+     engine
+  @ari/policy-engine   compiled document → decision; stages ordered so a denial cannot be escalated
+                       into an approval
+  @ari/risk-engine     nine computed signals over the tenant's own history; advisory by type
+  @ari/ledger          reservations, limit counters, decision and ticket writes; owns Postgres
+  @ari/approvals       quorum rows, token sealing and opening
+  @ari/signing         ticket seal/open, signer verification sequence, providers
+  @ari/audit           hash-chained trail, verifier, role grants
+  @ari/policies        version lifecycle: draft → activate, breadth comparison, justified rollback
+  @ari/simulation      advisory `eth_call` pre-check with chain/block/timestamp recorded
+  @ari/reconciliation  cross-checks decisions, reservations, tickets and signatures
+  chain-core /         adapter contract (validate, decode, digest of bytes, capabilities) and the
+  chain-evm / chain-sui  EVM and Sui implementations
+  apps/api             decision plane HTTP edge   ·   apps/signer  signing plane HTTP edge
+  apps/cli             operator and approver tool  ·  apps/web  console and marketing surface
+  rust/ari-kdf         Argon2id worker, cross-verified byte-for-byte against the Node binding
+
+5.5 Authoritative lifecycle
+
+  PROPOSED → PARSED → VALIDATED → SIMULATED → POLICY_EVALUATED → RESERVE_PENDING → RISK_EVALUATED
+  → DECIDED → AWAITING_APPROVAL → APPROVED → RESERVE_HELD → TICKET_MINTED → SIGNING_INITIATED
+  → SIGNING_COMPLETE → BROADCAST → BROADCAST_CONFIRMED
+
+Each transition is a row-level state change guarded by a trigger mirroring the engine's own table; the
+two copies are tested against each other by enumerating every (source, target) pair and comparing the
+database's verdict to the code's. Terminal-versus-retriable is defined by lawfulness: an idempotent replay
+of a completed request returns the original answer rather than a new attempt, and the recorded run shows
+`REFUSED: request is already in SIGNING_COMPLETE; a retry gets the original answer, not a new attempt`.
+
+
+--------------------------------------------------------------------------------
+6. AUTHORIZATION AND ENFORCEMENT MECHANISMS
+--------------------------------------------------------------------------------
+
+6.1 The canonical digest (P2)
+
+`canon/v1` is a type-tagged, length-prefixed, keys-sorted encoding: bigint → `b<digits>`, string →
+`s<len>:<bytes>`, bytes → `y<len>:<hex>`, array → `a[…]`, object → `o{k=>v,…}` with keys sorted;
+`number` raises, and any non-plain object (Date, Map, class instance) raises rather than encoding as an
+empty object, which would give every one of them the same digest. Tags are load-bearing: without them a
+field that changes JSON type in a refactor keeps its digest while changing its meaning.
+
+The digest is computed inside the kernel, memoised per evaluation, and `DENY` simply omits the field. The
+header at the derivation site records what this replaced: an earlier `evaluate()` took `state.digest` as
+input, which allowed a composition root to present candidate A with a digest over candidate B — ALLOW on
+the bytes shown, seal the digest handed to it, and two audit logs each internally consistent. Field
+selection is one allowlist owned by the schema package, with an explicit exclusion list; a test enumerates
+every key the candidate schemas can produce and demands that each is either digested or excluded. Adding
+a field without deciding which list it belongs to fails the suite. The excluded pair `requestId`/
+`idempotencyKey` is excluded because both identify a *submission*, not a payment: a retry must produce the
+same digest and must not make a second reservation.
+
+The caller-supplied `usdEstimate` is excluded for a sharper reason. It is what `usd_gte` compares, and it
+arrives on the candidate — so a caller could write `{cents: "0"}` and clear any threshold, while the bytes
+a human reviewed would not contain the figure that cleared it. Since there is no server-side price feed,
+the pipeline now drops the estimate whenever a governing policy has a `usd_gte` rule, and the kernel's
+absent-evidence branch escalates. Missing, stale or future-stamped evidence all escalate; a rule that
+cannot be evaluated is not a rule that passed.
+
+6.2 Decisions, limits and reservations (P1, P5)
+
+Money is `bigint`, crosses the wire as `numeric(80,0)` decimal strings, and never as int8 (10^30 raw wei
+is reachable and would overflow silently). A window's cap counts money that has left the system: `settled`
+leaves `current_reserved` when a payment succeeds — counting it in both places would double-count — but
+the settled total continues to bound the window, so an agent cannot spend the daily cap twice. A
+reservation is claimed, held, settled, released or abandoned; never deleted, because the row is the record
+that the limit was tested.
+
+6.3 Tickets and the boundary (P3, P4)
+
+`TicketClaims` is a strict schema: ticket id, request id, agent, wallet, policy version, digest, raw
+amount, issue and expiry instants, a nonce, and the wallet's authority mode. Sealing is an explicit
+field-by-field payload; verification HMACs exactly the bytes it received. Reusing the transaction
+canonicaliser here was rejected on the record: two canonicalisers is the substitution bug deferred, and a
+`a ‖ b ‖ c` notation in a design document is ambiguous as literally written.
+
+Single use is a one-way door in the schema, not a query: redemption flips a column and a trigger refuses
+any subsequent change; a second presentation is refused as `TICKET_ALREADY_USED`. A database trigger
+additionally refuses the *insert* of a ticket unless an ALLOW decision for that request already exists, so
+the ordering that matters — decide, then mint — cannot be inverted by any writer.
+
+The signer's own sequence, in order: open the seal; refuse a lifetime beyond the ticket TTL; refuse an
+issue instant further ahead than its clock-skew bound (both endpoints are self-reported by the decision
+plane, so a ticket claiming to be issued a year from now would otherwise expire a year and a minute from
+now and be unreadable as expired by any other clock); refuse at expiry; refuse a wallet it does not hold;
+compare digests; redeem; only then ask the provider. A `user_gated` wallet returns AWAITING_USER_SHARE and
+deliberately does not consume the ticket, because the human's device holds the other share and that
+authorization is still valid when it arrives.
+
+6.4 Approvals (P6)
+
+Quorum is enforced by rows, and the seal the agent eventually presents is minted by the row whose quorum
+is satisfied rather than by the process that asked. The approval token is bound to the request id, digest,
+policy version, agent, wallet, amount, currency unit, expiry and nonce. Expiry judgements are SQL
+predicates. The subject of a vote is a person, recorded as an actor class in the audit event
+(`approval.granted/human`), and an approver cannot record a vote that widens their own authority. In the
+recorded end-to-end run, the number of occurrences of the approval token in any response the requesting
+agent could read was zero, and the agent's own attempt to reach the decision endpoint returned 401 — an
+agent credential does not parse there.
+
+6.5 Risk, advisory by construction (P1)
+
+The risk plane scores nine signals over deterministic baselines from the tenant's own history, and its
+assessment type has no `outcome` field, so it cannot reach a decision — a score is an input to the policy,
+never a verdict. Five further signal names exist in the vocabulary and are excluded from the scoring module
+by the type system, with the reason stated at the exclusion (three cannot be computed because the request
+table stores recipient, amount and unit, not chain or asset). The alternative — a declared signal silently
+constant `false` — is the shape a policy author cannot detect from the console.
+
+Two consequences are operational and are kept visible. A tenant with no history scores MEDIUM rather than
+quiet, so an agent's first payment is "unknown", not "clean", and any policy escalating at LOW sends it to
+a human. And a missing assessment is a decision: the policy's `onRiskUnavailable` fallback fires (deny or
+escalate, reason `RISK_ENGINE_UNAVAILABLE`) even for a policy that never mentions risk. Before that fix, a
+null assessment fell through the stage unless the policy happened to write a risk condition, making the
+human-chosen fallback silently permissive for every policy that did not ask.
+
+6.6 Chain adapters (P2 on-chain)
+
+`chain-core` defines the adapter contract: parse, validate, produce chain-specific semantic answers, and
+compute `signingDigestOf(serializedBytes)`. `chain-evm` implements it, including construction of the
+EIP-1559 signing payload; `chain-sui` implements decode, validate and a digest over unsigned
+`TransactionData`. `chain-solana` does not exist, and is reported as absent rather than planned.
+
+Two decisions in this layer generalise. `txDigest` is nullable, because an unsigned EVM payload has no
+transaction hash — the hash covers the signature — and putting the signing hash in that slot hands
+reconciliation a receipt key that resolves to no receipt forever; Sui populates the same field legitimately
+because its digest is over unsigned transaction data. And fee fields became mandatory: an EVM candidate now
+requires `gasLimit`, `maxFeePerUnit` and `maxPriorityFeePerUnit`, all digested, because EIP-1559 charges
+`min(feeCap, tipCap + base)` and a transaction whose tip nobody named carries a fee the approving human
+never saw.
+
+6.7 Audit trail (P8)
+
+Per-tenant hash chain; the head is cached inside the transaction that extends it, which is sound only
+because the tenant's advisory lock is taken as the transaction's first statement. Every event carries an
+actor class (`agent` | `human` | `system`), and a proposal is its own event type rather than a state
+change. Verification recomputes from row content and never believes the stored hash column, and a window
+report takes its anchor from the log itself — the row at the requested sequence, whose `prev_hash` names
+its predecessor — so a deleted contiguous run cannot present a chain that agrees with itself. The report's
+own wording limits it: no break *from this event to the head as recorded at this time*, which is not a
+claim that the system holds every event. §9.4 measures what that sentence survives.
+
+
+--------------------------------------------------------------------------------
+7. IMPLEMENTATION DETAILS
+--------------------------------------------------------------------------------
+
+7.1 Runtime topology
+
+Two services (`apps/api`, `apps/signer`), each with its own connection pool and role; a CLI that is both
+the operator's and the approver's tool; a Next.js console whose control-plane screens render a labelled
+sample tenant and whose status, reason-code, signal and event vocabulary is copied from named packages
+rather than restated, so a screen cannot invent a state the engine never emits. Postgres 18 is the
+enforcement substrate; Redis appears in the compose topology but no client connects to it, so the request
+rate limit it implies is unimplemented — recorded in the environment template rather than quietly assumed.
+
+7.2 Cryptography
+
+Argon2id [14] for bearer credentials, with a Rust worker cross-verified byte-for-byte against the
+Node binding and a stated parameter floor; the measured throughput difference is modest (1,106 ms vs 898 ms
+for 64 concurrent verifies on this box) and reported as such, because the value is a tunable ceiling rather
+than a free speed-up — `@node-rs/argon2` was already Rust, and the async behaviour came from libuv's pool.
+HMAC-SHA-256 seals tickets and approval tokens, with key rings so an outstanding token still verifies
+during rotation. SHA-256 for canon/v1 digests and the audit chain; Keccak-256 for the EIP-1559 signing
+payload. Timing-safe comparison where a secret is compared, and a comment at the digest comparison
+explaining why it is not needed where both sides computed the value themselves — so nobody adds
+`timingSafeEqual` and implies a secret.
+
+7.3 Schema as policy (selected, with migration numbers)
+
+  002  signing_tickets_require_allow — a ticket row cannot exist without an ALLOW decision
+  003  audit_events_append_only — BEFORE UPDATE OR DELETE, row-level, with a transaction-local
+       amendment flag (§9.3 reports what this guard did not do)
+  008  grants: the application role cannot DELETE the tables that hold money or history
+  011  ticket tenancy derived from the decision; lifecycle state machines enforced in-row
+  012  ticket immutability: after minting, only redemption may move, and only from null to a timestamp
+  014  the rules the application believed it was enforcing, written as constraints
+  017  the ticket names the bytes: chain, signing digest, optional tx digest, sha256 of the payload,
+       byte length — with the immutability function widened to cover the new columns
+  018  TRUNCATE is not DELETE: a statement-level guard added during this evaluation (§9.3)
+  019  the ticket carries the bytes: `artifact_bytes`, written with the ticket and named in the
+       immutability trigger; added 2026-12-22 with Part B (§9.1)
+
+7.4 Reproducibility
+
+  pnpm typecheck                     # no database needed
+  pnpm test:unit                     # 572 cases / 32 files (branch), no database needed
+  pnpm db:up                         # Postgres on 127.0.0.1:5435, Redis on 6381
+  pnpm test:security                 # 276 cases / 16 files; refuses to run without a database
+  pnpm seed                          # operator + approver credentials for a fresh ledger
+  node --import tsx scripts/e04-part-b.mts   # E-04: 21/21 expectations, no database
+  node --import tsx scripts/e02-signer-clock.mts  # E-02: 6/6 expectations, uses the database above
+
+Security suites share one database and apply all migrations once before workers start; the database is
+never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
+instance of getting this wrong during this evaluation). `tests/security/simulation.test.ts` starts its own
+anvil on port 8561 and declines to run if the port is already occupied — a control against green assertions
+about somebody else's chain.
+
+
+--------------------------------------------------------------------------------
+8. EXPERIMENTAL DESIGN
+--------------------------------------------------------------------------------
+
+8.1 Method
+
+Every experiment follows one template, fixed before execution: property under test; threat and attacker
+capability; initial state; procedure; expected behaviour; actual behaviour; implementation; verdict;
+remediation; residual limits. Two rules make the results mean something.
+
+Inversion. A test is evidence only if it has been seen to fail for the reason it claims to detect. Where a
+guard is being asserted, the guard is removed — in the migration file, not in the live schema, because the
+suite replays every migration before workers start and silently reverts a hand-made mutation — and the
+test is run against the weakened state. E-01 and C13 are both reported with their inversion results.
+
+Controls that are not confabulated. Where a claim concerns a chain, the control is a node that signs or
+refuses; where it concerns a database guard, the control is the catalogue rather than the documentation.
+Several findings below came from asking Postgres what it enforces (`pg_trigger`, `pg_policy`,
+`has_table_privilege`, `pg_get_constraintdef`) instead of reading the migration comment that describes it.
+
+No manufactured numbers. Test counts are runtime counts from a specific commit and command; nothing is
+projected, rounded up, or quoted from a previous session's log.
+
+8.2 Environment
+
+Node 26.3.0, vitest 5.0.1, PostgreSQL 18 (psql client 18.4) in a container on 127.0.0.1:5435, foundry
+anvil 1.8.1 (suite-managed on 127.0.0.1:8561). Tree: `feat/chain-binding` at `7af604a` plus the changes
+in §9; `main` at `a81111f` measured as the control. One working session, 2026-11-01.
+
+A second session, 2026-12-22, on the same branch at `d5f61f4`→`7cf527b`, produced Part B and E-04
+(§9.1, §9.6). Same toolchain except Node v24.18.0 — the box changed between sessions, and the counts
+below are re-measured rather than inherited from the first one.
+
+8.3 Attack families and their state
+
+  Family                              Cases        Result
+  ------------------------------------------------------------------------------
+  Authorization (bypass, escalation,  covered by   asserted in the 276-case database suite,
+  caller-supplied digest)              suite        plus §9.1's gap at the signer (closed 2026-12-22)
+  Ticket (replay, double consume,                   one-way redemption and concurrent claims
+  cross-process)                                   tested; see §9.2 for the mock caveat
+  Financial integrity (concurrency,                 ledger-level yes; engine-level property
+  limit bypass)                                     untested under the app role (§9.4)
+  Cryptographic/validation (canonical, golden       three anvil-signed payloads, frozen vectors
+  vectors, RLP, calldata edges)                     (§9.1 for the byte-binding gap, closed)
+  Audit integrity (edit, delete,                    measured in this evaluation: E-11
+  truncate, verifier answers)
+  Implementation regressions (clock,                three found today, all fixed with
+  unscoped counts, silent no-ops)                    inversion-tested regressions
+
+
+--------------------------------------------------------------------------------
+9. SECURITY EVALUATION AND RESULTS
+--------------------------------------------------------------------------------
+
+9.1 Binding a ticket to the bytes a signature will cover — E-01 at the schema, E-04 at the signer
+
+Finding. `017` adds five columns that make a ticket name the artifact a signature will cover, and one
+CHECK constraint intended to make that a database fact. Every sub-condition of that constraint is a
+pattern match or an inequality, and in SQL's three-valued logic a pattern match against NULL yields
+UNKNOWN — which a CHECK accepts, because a check constraint is satisfied when its expression evaluates to
+true *or to null* [24]. So a row with `chain = 'evm'` and `signing_digest`, `bytes_sha256` and
+`byte_length` all NULL satisfied the constraint that exists to forbid exactly that.
+
+Measurement. Four inserts of that shape were accepted against the live schema; `ADD CONSTRAINT` validated
+them as conforming. The zero-byte case (`byte_length = 0`) and the cross-chain case (`chain='evm'` with a
+`sui/…` digest) were correctly refused — the hole was specific to absence. Fix: three `IS NOT NULL`
+conjuncts. The migration was then replayed twice with `ON_ERROR_STOP=1`, RC=0, against a database holding
+84 bound tickets, so the stricter predicate is both idempotent and satisfied by existing data.
+
+Inversion. With the guards stripped from the migration file, the new regression block fails on exactly the
+three NULL-shaped cases and passes the other three, including the well-formed control. That is the
+evidence that both the fix and the tests carry information.
+
+Impact, stated conservatively. This is a defence-in-depth defect, not a live bypass: `mintTicket` takes a
+required artifact and populates every column (all 84 bound rows in the live database are fully populated),
+so no application path mints an unbound ticket today. What was repaired is the weaker-sounding and more
+important claim — the property that `017`'s own header says the database enforces was enforced only by
+TypeScript.
+
+The larger half of this property was open when this evaluation began, and was its central negative result.
+Nothing verified that the bound `signing_digest` corresponded to the bytes that got signed: the signer
+hashed the canonical *string it was handed* and compared that to the ticket's `canon/v1` digest; it never
+called `verifyDigest` and never read `signing_digest` or `bytes_sha256`. The construction layer produced
+correct bytes — three payloads signed and mined by anvil, with the digest recomputed from the node's own
+signed envelope asserted equal to the construct path's — but the signing boundary did not consult them.
+The sentence the paper could then defend was:
+
+  A ticket cannot be minted for a payment the policy did not ALLOW, and cannot be redeemed twice.
+  Whether the bytes a signature covers are the bytes the ticket named is not enforced at the signer.
+
+That was Invariant 3 as *reachable but not enforced*, with the prerequisite work (ticket columns,
+mandatory chain configuration, refusal at mint) landed and the enforcement step — the signer recomputing
+`signingDigestOf(bytes)` and answering `CHAIN_BINDING_MISSING` / `CHAIN_BYTES_DIGEST_MISMATCH` — absent.
+
+**Closed 2026-12-22 (commit `d576d7a`).** The payload now travels with the ticket as `serializedBytes`
+and this process re-derives its own answer from it: `packages/chain-evm/src/verify.ts` hashes, measures,
+decodes and re-digests the presented bytes and compares all four binding fields, and the check runs
+*before* redemption, so a substitution or a corrupted transport spends nothing and the honest retry still
+resolves. The bytes are carried from construction (`ConstructedTransaction` returns the verdict and the
+bytes it was taken over) through the artifact row (`019`, `artifact_bytes`, named in the immutability
+trigger) to the signer; a retry re-seals from the stored row rather than rebuilding a payload.
+
+The measurement is E-04, run at the boundary rather than asserted about it: **21/21, rc=0**, over all
+three golden vectors — the canonical payload signs, one bit flipped is refused with nothing spent, a
+non-minimal RLP list header for the *same* logical transaction is refused, a binding whose
+`signing_digest` names another vector's transaction is refused (so the two digests are checked
+independently), and the inversion — the same presentations through a verifier that answers yes — signs,
+which is what makes the refusals the check's answers rather than an artifact of the path. The same
+property runs in the suite on the real path: `authorize` constructs the bytes, mints the ticket from
+them, one flipped byte is refused at the signer, and the honest payload then signs with the same ticket
+(`tests/security/pipeline.test.ts`).
+
+So the sentence now defensible is:
+
+  A ticket cannot be minted for a payment the policy did not ALLOW, cannot be redeemed twice, and cannot
+  be redeemed against bytes other than the ones it named: the signer re-derives every binding field from
+  the payload it is handed and refuses anything else before the ticket is spent.
+
+Three limits keep it from being a stronger claim, and each is stated where it applies: the verifier is
+EVM-only (a Sui binding is refused as an *identity* mismatch, not verified), the provider is still a mock
+(`main.ts` exits unless `SIGNING_PROVIDER=mock`), and the bytes cross a process boundary in an HTTP body
+whose channel is protected only by transport security — the check defends the content, not the pipe.
+
+9.2 Authorization, limits and approvals — behaviour asserted against the running system
+
+Two families of evidence are kept separate because they are not the same kind of claim.
+
+Measured today, as part of the gates: 276 database-backed cases across 16 files pass, covering decision
+ordering, single use, immutability, quorum, no-self-approval, RLS isolation, lifecycle transition
+agreement between the SQL trigger and the engine's table, credential revocation and expiry under a
+forced process-clock skew, and the ledger's reservation machine. On `main` the same suite is 265 cases;
+the difference is the byte-binding work plus this paper's regressions.
+
+Recorded earlier and cited as prior observation (2026-09-26, two live processes and anvil, not re-run for
+this paper): six $900 requests against a $5,000 daily cap, five `COMPLETE` and the sixth
+`DENIED [AMOUNT_EXCEEDS_DAILY_LIMIT, LIMIT_RESERVATION_FAILED]` with `current_reserved=0, settled=4500000000`
+— over-limit refused by the ledger after the policy matched; an approval loop in which the requesting
+agent's own attempt to decide returned 401, the approver's vote was recorded as
+`approval.granted/human`, and the token appeared zero times in anything the agent could read; and a
+simulation matrix in which a wallet address with no deployed code answers `TARGET_HAS_NO_CODE` even though
+`eth_call` on it returns `0x`, and a node configured for the wrong chain answers
+`CHAIN_ID_MISMATCH` without issuing the call.
+
+The mock caveat applies to all of it. There is no real signing provider in the repository: the signer
+exits unless the environment names `mock`, and roughly 120 cases assert behaviour of that mock. Statements
+in this section are therefore about protocol correctness across a process boundary, not about a signing
+device.
+
+9.3 E-11 — what the audit verifier actually answers when history is removed
+
+The suite had, until this evaluation, never removed audit rows and asked the verifier: every delete test
+asserts a refusal. Two shapes matter, and they get opposite answers.
+
+Middle run removed (two of five events): the verifier reports exactly one break, of kind `LINK`, at the
+first surviving row, and `events: 3`. There is no `HASH` break — the surviving rows are untouched and each
+still recomputes correctly. A verifier that hashed rows against the stored column, which is the naive
+reading of "verify the chain", would call this trail intact. Only the link walk sees the gap.
+
+Tail removed (the newest two of five): the verifier reports `ok: true` with `events: 3` and a *different*
+head. This is not a defect; it is the property of a hash chain with no external witness. Three surviving
+rows are internally consistent, so the verifier correctly answers the question it was built. Detecting
+truncation needs a head held elsewhere, which is why the report exports one — and precisely what a
+transparency log provides and ari does not: a signed tree head, consistency proofs between heads, and
+monitors comparing them [21,22]. The test asserts this true behaviour so that a future claim of
+tamper-evidence without the qualifier fails a test.
+
+Two further defects surfaced on the way, both in the "refusal that is not a refusal" family.
+
+  C13 — `003`'s amendment hatch could not delete, and reported success anyway. The guard is
+        `BEFORE UPDATE OR DELETE … FOR EACH ROW`; on its amend branch it returned `NEW` for every
+        operation. In a BEFORE DELETE row trigger `NEW` is null, and a null return from a BEFORE trigger
+        means "skip this row". Measured under `SET LOCAL ari.audit_maintenance = 'amend'`: `UPDATE 1`,
+        `DELETE 0` — against rows that existed. An operator following the documented procedure would read
+        zero affected rows as absence. Fixed to raise explicitly for DELETE under amendment, with UPDATE
+        still permitted, and the test asserts both halves so the hatch cannot quietly die in either
+        direction. The design choice was refusal over capability: amending a trail is an edit, and erasing
+        history is not an amendment.
+
+  C14 — TRUNCATE was never in what "append-only" meant. Asked of the catalogue rather than of the docs:
+        zero TRUNCATE triggers on the table, and `has_table_privilege('ari','ari.audit_events',
+        'TRUNCATE') = true`. The application role cannot truncate, so this was a DDL-adjacent gap rather
+        than one an application credential could walk through — but it is the single statement that
+        removes every tenant's history, and it required no stated intent. `018` adds a statement-level
+        guard honouring the same amendment flag, so the act remains possible by declaration and
+        impossible by accident. A guard bypassable only by stated intent is a gate; one bypassable only by
+        `DROP TRIGGER` is a reason to drop the trigger, which no row-level defence can prevent.
+
+9.4 The suite as evidence: what 848 cases do and do not establish
+
+An adversarial read of the test suite (read-only, 58 file inspections) produced the following, each with a
+location. It is included because an evaluation that cites its own test count without auditing what those
+tests assert is not an evaluation.
+
+  • Counting drift. The project's own memory claimed 811 tests across 47 files, with 546 unit. Neither
+    figure reproduces by either counting method (runtime: 567 unit + 275 security = 842 across 48 files;
+    literal `it(`/`test(`: 753). Reported here with commit and command; the memory file was corrected.
+    Re-measured 2026-12-22 on the same branch after Part B: 572 unit + 276 security = 848 across 48
+    files — the delta is the byte-binding work and this paper's regressions, and it is quoted here rather
+    than left to be inherited.
+  • Mock ratio. ~120 cases assert against `MockSigningProvider`/`MockSimulationProvider`. `packages/
+    simulation/test/simulation.test.ts` monkeypatches `globalThis.fetch` — a fake node, in a file that
+    otherwise reads as chain-adjacent.
+  • No seeds. Four files hold 26 `fc.assert` sites and no `seed:` anywhere, so no property result is
+    reproducible on request. The Phase-2 concurrency property runs at `numRuns: 8`, against 200–300 in the
+    pure suites.
+  • Vacuous property shapes. `policy-engine/test/properties.test.ts` guards several invariants with
+    `if (decision.outcome !== 'ALLOW') return;` over a generator that rarely yields ALLOW; most runs
+    assert nothing. One test compares a canonical encoding with itself, which cannot fail.
+  • Wrong-privilege concurrency. The limit-race tests run through the table owner role while the same
+    file's header states that owner-role tests make a class of bug invisible. Property P5 is therefore
+    tested at the ledger but not at the privilege the service actually holds.
+  • Broad rejection. Several refusal assertions accept any error — e.g. a pattern that matches either the
+    named trigger message *or* a plain foreign-key violation — so the trigger is not proven to have fired.
+  • Structural gaps. `packages/chain-core` has no test directory, and `packages/chain-sui/test/
+    vectors.test.ts`, named in that suite's own header as the fix for circular fixtures, does not exist:
+    the Sui decoder is checked against a writer that shares its assumptions.
+  • One hazard reproduced by the authors of this paper. The first version of a test in §9.3 counted the
+    audit table globally to prove nothing had been lost. In a combined run against one shared Postgres
+    with fifteen parallel workers that count is everybody's history, and the test failed on traffic it did
+    not own. Tenant-scoped counts are the rule; the rule was in the project memory and was broken anyway,
+    which is the argument for putting such rules in the harness rather than in prose.
+
+Net assessment. The database-enforced properties — single use, immutability, quorum with
+no-self-approval, RLS isolation, lifecycle agreement, DB-clock expiry — are genuinely exercised, and they
+are the substance of §9.2. Of the four properties that concern the signer's independent judgement (caller-
+digest distrust, runtime clock, deleted-run detection, digest-of-bytes equality), three now have
+measurements behind them — deleted-run detection in §9.3, digest-of-bytes equality in §9.1 (E-04), and
+the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a fixture) — and the fourth
+(caller-digest distrust) is reported as open.
+
+9.5 Defects found in this evaluation
+
+  ID   Component                     Defect                                                State
+  -----------------------------------------------------------------------------------------
+  C1   migrations/017                CHECK bypassed by NULL (three-valued logic)           fixed + inverted test
+  C13  migrations/003                amendment hatch: DELETE silently a no-op               fixed (loud refusal) + test
+  C14  migrations/003/018            no TRUNCATE guard on an append-only table             fixed (018) + test
+  C15  audit verifier                deleted-run behaviour never tested                    4 new tests, both shapes
+  C16  signing boundary              sealed chain digests were never checked against the    fixed (verify.ts, 019,
+       (Invariant 3)                 bytes presented for signing — Part B was absent        Part B) + E-04 21/21
+  —    branch suites                 14 failures, four distinct fixture causes             all green, no check loosened
+
+9.6 Reproduction
+
+  pnpm typecheck                → RC=0
+  pnpm test:unit                → 572 passed (32 files)
+  pnpm test:security            → 276 passed (16 files)          [Postgres on 127.0.0.1:5435]
+  psql -v ON_ERROR_STOP=1 -f migrations/017_the_ticket_names_the_bytes.sql   × 2 → RC=0
+  psql -v ON_ERROR_STOP=1 -f migrations/019_the_ticket_carries_the_bytes.sql × 2 → RC=0
+  node --import tsx scripts/e04-part-b.mts        → 21/21 expectations, rc=0
+  node --import tsx scripts/e02-signer-clock.mts  → 6/6 expectations, rc=0   [uses the database above]
+  # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
+  npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
+                                → 3 failed | 3 passed            (restore → 21 passed)
+  npx vitest run tests/security/audit.test.ts
+                                → 21 passed, including both §9.3 shapes
+
+  # load caveat: two intermediate full runs hit 30 s timeouts in audit.test.ts (the hashtext
+  # collision pair) and identity.test.ts (the catalogue walk) while the box ran at load ~25;
+  # each passed when re-run alone (21/21, 23/23). Quoted counts are from the green full run.
+
+9.7 Experiments attempted, not concluded, or deliberately not run
+
+E-04 (mint a ticket from constructed bytes and compare the bound `signing_digest` against the adapter's
+digest of the payload) was designed on 2026-11-01 and **executed 2026-12-22**: `scripts/e04-part-b.mts`
+seals a ticket over each of the three golden vectors' constructed bytes and presents seven expectations
+per vector through the real verifier — 21/21, rc=0, with the inversion included. It proves Part A's
+values are correct rather than merely well-shaped, and it now sits with Part B rather than waiting for it.
+The TRUNCATE experiments were run
+inside transactions that always roll back, with a tenant-scoped count asserting restoration; the table was
+never emptied in a committed statement. No experiment was run against a public chain: earlier measurement
+of public gateways [this project's log, 2026-09-29] found them unusable as a substrate — one well-known
+gateway answers `eth_chainId` and refuses the four methods a simulation needs, and three that initially
+served everything were rate-limiting or returning HTML within two minutes of light probing.
+
+
+9.8 E-02 — the signer's clock, measured at the composition root
+
+The gap, restated from §9.4: every suite test hands `redeemAndSign` a fixed clock (`nowMs: () => NOW`),
+so the suite proves the checks *use* whatever clock they are given and proves nothing about the clock the
+deployed signer gives them. Property (iv) was reported on that basis, and this is the measurement that
+closes it.
+
+`scripts/e02-signer-clock.mts` boots `startSigner` — the composition root `apps/signer` actually runs —
+against the suite's database as `ari_app`, with its real `claimTicket` store, its real handler and an
+ephemeral port, then presents three tickets sealed over one constructed EIP-1559 payload: **valid**
+(issued now), **expired** (issued 120 s ago, so 60 s past its window with a full 60 s lifetime), and
+**ahead** (issued 60 s in the future, beyond the 5 s skew bound, lifetime in-window). **6/6, rc=0**:
+
+  1. the runtime clock tracks wall time — two reads 42 ms apart, drift within 44 ms of `Date.now()`;
+  2. the expired ticket, through `signer.handle` → `403 TICKET_EXPIRED`, row left unredeemed;
+  3. the far-future ticket → refused with the bound named in the detail ("more than 5000ms ahead of
+     this signer's …"); the code is `TICKET_INVALID` — there is no `TICKET_CLOCK_SKEW` reason code,
+     only the `TICKET_CLOCK_SKEW_MS` constant, which the first version of the script got wrong by
+     matching the constant's name instead of reading the branch;
+  4. the valid ticket → `202` with its own id (the control: this clock does not refuse everything);
+  5. inversion: the same expired ticket with only `nowMs` replaced by `expiresAtMs − 1` → `SIGNED`.
+     Same ticket, same handle shape, same store; only the clock differs — so case 2's refusal is the
+     clock's answer, not the seal's, the wallet list's or the store's;
+  6. the row behind that redemption is expired by wall time, yet `claimTicket`'s `expires_at_ms > $3`
+     let it through — the SQL guard is fed the presenter's clock, as that function's own comment says
+     it is meant to be.
+
+Case 6 is worth stating separately because "the database checks expiry" reads naturally as "the
+database's *own* clock checks expiry", which is a different claim: credentials really do work that way
+(`revoked_at <= now()` on the database clock), tickets do not. The TypeScript check and the SQL check
+share one clock, so they catch a forgotten check rather than a wrong one — a signer whose clock runs slow
+would be agreed with by its own database.
+
+Two script errors are recorded in the results file because each produced a wrong answer that looked like
+a result: the `TICKET_CLOCK_SKEW` expectation above, and a first run in which the tickets were sealed
+with ids independent of their rows, so `claimTicket` found nothing and every store-bound case read
+`TICKET_ALREADY_USED`. The script now mints first, seals over the row's id, and asserts the seal's window
+equals the row's `expires_at_ms`.
+
+Limits. Measured, not guarded: nothing in `pnpm test:security` boots `startSigner`, so a regression of
+`main.ts:166` to a frozen clock would pass every suite gate and fail only this script. Still a mock
+provider, and the cases go through the handler rather than the HTTP socket — the clock lives in `deps`,
+which both paths share, but the transport is unmeasured here.
+
+
+--------------------------------------------------------------------------------
+10. DISCUSSION
+--------------------------------------------------------------------------------
+
+10.1 The defect pattern is one pattern
+
+Three of the four defects found here share a shape: a guard that fires on presence and stays silent on
+absence. A CHECK whose sub-conditions are pattern matches is satisfied when the value is missing. A
+row-level trigger that returns `NEW` on a DELETE path deletes nothing and reports success. An append-only
+guarantee written as `UPDATE OR DELETE` does not mention the statement that removes the most history at
+once. The fourth defect is the same shape with the guard absent entirely: the signing boundary matched a
+digest of the string it was handed and had no refusal for the payload at all (§9.1). In each case the
+failure mode is not a bypass an attacker had to discover; it is a *missing refusal*, which is harder to
+see from prose — the first three because the guard is present, named, and tested, the fourth because the
+project's own documentation called the property enforced. The tests that existed asserted that ordinary
+writes were refused, and were satisfied.
+
+This has a concrete design consequence we would recommend to anyone building on a relational enforcement
+substrate: write the guard so that the absence case is an explicit FALSE (`x IS NOT NULL AND …`), and
+test the guard by removing the input rather than by attacking it. Our inversion step — strip the guard,
+watch the named cases fail — is what turned four plausible fixes into evidence; the fourth inversion is
+E-04's, where the same presentations are signed the moment the check is told to say yes.
+
+10.2 What Postgres buys, and what it costs
+
+Placing enforcement in the database earned its keep here. A trigger refused a ticket without an ALLOW
+regardless of which writer arrived; a CHECK refused a cross-chain digest; row triggers refused edits from
+the table owner; grants denied deletion to the application role; and the lifecycle machine is testable
+against its own SQL twin by enumerating every transition. Where the paper can say "the application cannot
+get this wrong quietly", it is because of this layer.
+
+It cost three things, all visible in §9. Three-valued logic and its interaction with constraints — the semantics Codd objected to in the first place [25]; the
+fact that owners bypass row security unless forced [23], which turns "we set the role at connect time"
+into a load-bearing deployment rule rather than a style choice; and the knowledge that DDL rights sit
+outside every one of these guards, so the honest claim is "guards against mistakes and against the
+application's privileges", not "guards against the operator".
+
+10.3 The boundary's strength is the union of what each side recomputes
+
+The architecture's argument is that two processes re-deriving the same facts is worth more than one
+process being careful. The evaluation sharpens that into a testable question: what, exactly, does the
+second process re-derive? It re-derives the ticket's seal, bounds the lifetime and the skew, checks its own
+wallet list, matches a digest, and — since 2026-12-22 — re-derives the chain artifact: the bytes it will
+be asked to sign are measured, hashed, decoded and re-digested against the ticket rather than taken on the
+caller's word (§9.1). It still has no provider that is not a mock. A
+boundary can be real and still thin, and thickness is measured per check, not per process.
+
+10.4 Why the test suite needed to be audited to be cited
+
+An evaluation section that reports "848 tests pass" is reporting a quantity, not a property. The
+inventory in §9.4 changed four of our claims: the mock ratio downgraded signing statements to protocol
+statements; the absence of seeds made property testing unciteable as reproducibility evidence; the
+owner-role concurrency tests showed a security property being tested at the wrong privilege; and the
+broad-rejection patterns meant several refusal results could not be attributed to a named guard. We
+include this section because the alternative is a paper whose evidence is a number, and because the
+failures found in the tests are, almost without exception, failures of the same class the system is
+designed to prevent: a check that passes when it should refuse.
+
+
+--------------------------------------------------------------------------------
+11. LIMITATIONS AND FUTURE WORK
+--------------------------------------------------------------------------------
+
+11.1 Status of every claim, separated by kind
+
+The distinction between implemented, mocked, incomplete and unverified is the part of this paper a reader
+should trust least and check most, so it is tabulated rather than scattered.
+
+  Implemented and exercised in tests        decision kernel and its three outcomes; canon/v1 digest
+                                            derivation and verification; reservations with settled-plus-
+                                            reserved bounding; approval quorum and no-self-approval;
+                                            single-use redemption and ticket immutability; RLS across
+                                            every tenant table; audit chain with append/edit guards
+                                            (§9.3); credential expiry and revocation on the database
+                                            clock; lifecycle agreement between SQL and the engine;
+                                            digest-of-bytes equality at the signer (Part B — E-04,
+                                            21/21 over three vectors, plus the pipeline case);
+                                            expiry judged on the runtime's own clock (E-02, §9.8 —
+                                            measured by script through `startSigner`, not by a suite
+                                            test, which is stated rather than glossed).
+
+  Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
+                                            its own header names does not exist); the EVM adapter's
+                                            nonce guard (no `eth_getTransactionCount` in the simulation
+                                            client, so `expectedNonce` is null in every deployment).
+
+  Mocked                                    signing. `apps/signer` exits unless the provider is `mock`,
+                                            and ~120 cases assert that mock's behaviour. Simulation is
+                                            mock in the deployed services; staging therefore proves
+                                            policy, sealing, delivery, credentials, row security and the
+                                            approval loop, and proves nothing about a chain or a wallet.
+
+  Absent                                    the Solana adapter; a server-side price feed, which makes
+                                            every USD-denominated policy rule an escalation rather than a
+                                            decision; the dWallet address derivation, so signer-backed
+                                            wallets answer `WALLET_ADDRESS_UNKNOWN`; a token-metadata
+                                            registry in deployments, which is the last thing standing
+                                            between construction and enforcement.
+
+  Unverified                                the risk weights and bands (chosen numbers with no corpus);
+                                            per-tenant throughput under the tenant advisory lock (a
+                                            benchmark, not a test, and asserted by nothing); external
+                                            security review, which has not happened; anything about a
+                                            public gateway as a payment substrate, beyond the earlier
+                                            measurement that rejected it.
+
+The published systematisation of wallet failures [7] is the external evidence that this class of boundary
+matters; the incidents it catalogues are signing-side failures, and ari's contribution is to move the
+decision ahead of the signer rather than to make the signer itself safer.
+
+11.2 Threats this architecture does not meet
+
+It does not protect against a compromised decision plane, and it would be wrong to read it that way: the
+plane can seal an ALLOW for anything it can construct, and the signing boundary inherits whatever the plane
+believed. The signer's independence is bounded by what it re-derives, and since 2026-12-22 the
+transaction bytes are on that list (§9.1) — though only for EVM, only against a mock provider, and only
+as far as the payload's own contents are concerned. It does not survive an actor with DDL rights, who can disable any row-level guard; the Postgres
+trigger semantics that made C13 possible are the same ones that make a `DROP TRIGGER` the real
+backstop-free escape [27]. It offers no availability story; no protection for the *content* of the agent's
+proposal — a policy cannot tell a payment the operator would hate from one they would approve unless
+somebody writes that rule, which is the classic remaining role for a human and the reason
+REQUIRE_HUMAN_APPROVAL exists as an outcome rather than a workaround [3,4]; and its audit trail does not
+witness itself, so truncation of recent history is invisible without an external copy of the head
+[21,22].
+
+11.3 Future work, ordered by what it would let the paper say
+
+  1. ~~Part B: the signer recomputes `signingDigestOf(bytes)` and answers `CHAIN_BINDING_MISSING` /
+     `CHAIN_BYTES_DIGEST_MISMATCH`, plus E-04~~ **Done 2026-12-22** (`d576d7a`; E-04 21/21). This
+     converted "cannot be minted unbound" into "cannot be signed unbound". What it does *not* yet cover:
+     a Sui or Solana payload (refused on identity, not verified), and any provider other than mock.
+  2. Fix seeds for property tests, re-run the concurrency gate as `ari_app` rather than the table owner,
+     and narrow the broad-rejection assertions so a refusal names its guard.
+  3. A second decision-plane check that is not the decision plane: an asymmetric ticket seal, so the
+     signer holds a verification key the policy engine cannot use to mint authority.
+  4. External witness for the trail: periodic head publication, or a Merkle construction with consistency
+     proofs, to move §9.3's tail case from "invisible" to "detectable by a third party".
+  5. The Solana adapter, and the durability work the same table of open items names: an operator-supplied
+     asset registry, `eth_getTransactionCount` for nonce authority, a price feed, dWallet address
+     derivation, and reconciliation that reports minted-but-never-redeemed tickets per tenant — the one
+     tenant-bearing table with no row security currently accumulates them indefinitely, and a count during
+     an earlier staging run gave 635 redeemed against 3,368 unredeemed.
+  6. Clock discipline as a stated property rather than a series of fixes: every verdict that depends on
+     time is taken by the store that persists the state [15], with bounded tolerance for the gap between
+     machines [26,28] and no reliance on a caller's instant.
+
+11.4 Artifacts
+
+Source of this evaluation, including the corrected migrations and the new test blocks, is in the ari
+repository on `feat/chain-binding` at the time of writing (uncommitted changes in the working tree:
+`migrations/003_audit.sql`, `migrations/017_the_ticket_names_the_bytes.sql`,
+`migrations/018_truncate_is_not_delete.sql`, `tests/security/decisions.test.ts`,
+`tests/security/audit.test.ts`, and four fixture fixes). The evidence map, the verified reference list,
+the test inventory and the per-experiment methodology records live in `~/research/ari-paper/`.
+
+
+--------------------------------------------------------------------------------
+12. CONCLUSION
+--------------------------------------------------------------------------------
+
+ari implements the thesis: an autonomous agent is given financial authority only up to what a compiled
+policy permits, that authority is committed to by a digest the deciding component derives for itself, and
+the object that crosses to the process holding the key is a single-use seal that cannot exist without an
+ALLOW behind it. Most of that is enforced below the application, in a database whose triggers, constraints,
+grants and row policies refuse the writes the code is not allowed to make, and that placement is what the
+evaluation could actually attack.
+
+The evaluation found the architecture's claims were both stronger and weaker than its documentation said.
+Stronger: the append-only trail resisted deletion and editing more thoroughly than the design notes
+implied, and one of its guards had simply never been asked about the statement that removes the most
+history at once. Weaker: the schema rule that binds an authorization to the bytes of a transaction did not
+bind anything when the bytes were absent, the documented amendment path for the audit trail reported
+success while removing nothing, and the signing boundary — the paper's reason for existing — verified a
+string it was handed rather than the bytes it would sign. All three were real, and all three are now fixed
+with an inversion-tested regression; the third was closed during this evaluation rather than before it,
+which is why §9.1 reports the gap and its measurement with a date.
+
+The honest summary of the contribution and its limit is this. Deterministic, below-the-application
+enforcement of agent payment authority is real, testable, and catches defects that careful application
+code does not: three of the four defects found were in the guard layer itself, and each
+was invisible to the tests that existed. The boundary between deciding and signing is worth building — and
+its value is exactly the union of what the second process re-derives, which is a measurable list. Until
+2026-12-22 that list stopped short of the transaction bytes; it now includes them, for EVM payloads,
+against a mock provider. A paper that stopped at the architecture would have claimed a control the system
+did not have at the time; the measurement — of the gap first, then of the closure — is the contribution.
+
+
+--------------------------------------------------------------------------------
+13. REFERENCES
+--------------------------------------------------------------------------------
+
+ [1] Greshake, Abdelnabi, Mishra, Endres, Holz, Fritz. "Not what you've signed up for: Compromising
+     Real-World LLM-Integrated Applications with Indirect Prompt Injection." arXiv:2302.12173; ACM AISec
+     2023, DOI 10.1145/3605764.3623985.
+ [2] Debenedetti, Zhang, Balunović, Beurer-Kellner, Fischer, Tramèr. "AgentDojo: A Dynamic Environment to
+     Evaluate Prompt Injection Attacks and Defenses for LLM Agents." NeurIPS 2024 Datasets & Benchmarks;
+     arXiv:2406.13352.
+ [3] OWASP GenAI Security Project. "LLM Top 10 for 2025", item LLM06:2025 Excessive Agency.
+     https://genai.owasp.org/llmrisk/llm062025-excessive-agency/
+ [4] OWASP GenAI Security Project. "Top 10 for Agentic Applications (2026)", published 2025-12-10.
+     https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/
+ [5] Hardy. "The Confused Deputy: (or why capabilities might have been invented)." ACM SIGOPS Operating
+     Systems Review 22(4):36–38, 1988. DOI 10.1145/54289.871709.
+ [6] Miller. "Robust Composition: Towards a Unified Approach to Access Control and Concurrency Control."
+     PhD thesis, Johns Hopkins University, 2006.
+ [7] Erinle, Kethepalli, Feng, Xu. "SoK: Design, Vulnerabilities, and Security Measures of Cryptocurrency
+     Wallets." Computer Networks 273:111691, 2025; arXiv:2307.12874.
+ [8] Hardt (ed.). "The OAuth 2.0 Authorization Framework." RFC 6749, 2012.
+ [9] Lodderstedt, Bradley, Labunets, Fett. "Best Current Practice for OAuth 2.0 Security." RFC 9700 /
+     BCP 240, 2025.
+[10] Jones, Bradley, Sakimura. "JSON Web Token (JWT)." RFC 7519, 2015.
+[11] Fett, Campbell, Bradley, Lodderstedt, Jones, Waite. "OAuth 2.0 Demonstrating Proof of Possession
+     (DPoP)." RFC 9449, 2023.
+[12] Popov, Nystroem, Balfanz, Hodges. "The Token Binding Protocol Version 1.0." RFC 8471, 2018.
+[13] Bloemen, Logvinov, Evans. "EIP-712: Typed structured data hashing and signing." Ethereum Foundation,
+     2017.
+[14] Arch, Pepping. "Argon2 and Argon2id, Version 1." RFC 9106, 2019.
+[15] Lamport. "Time, Clocks, and the Ordering of Events in a Distributed System." CACM 21(7):558–565,
+     1978. DOI 10.1145/359545.359563.
+[16] Buterin, Weiss, Tirosh, Nacson, Forshtat, Gazso, Hess. "ERC-4337: Account Abstraction Using Alt
+     Mempool." Ethereum Foundation, 2021.
+[17] Safe. "Transaction Guards" and "Modules" — safe-global/safe-contracts, docs/overview.md.
+[18] Coinbase / x402 Foundation. "x402: HTTP-native payments." https://x402.org/, 2025.
+[19] Google et al. "Agent Payments Protocol (AP2)." https://ap2-protocol.org/, 2025.
+[20] Stripe, OpenAI. "Agentic Commerce Protocol (ACP)."
+     https://docs.stripe.com/agentic-commerce/protocols/acp, 2025.
+[21] Laurie, Langley, Kasper. "Certificate Transparency." RFC 6962, 2013.
+[22] Crosby, Wallach. "Efficient Data Structures for Tamper-Evident Logging." USENIX Security 2009.
+[23] PostgreSQL documentation. "Row Security Policies" — including the table-owner bypass and FORCE ROW
+     LEVEL SECURITY. https://www.postgresql.org/docs/current/ddl-rowsecurity.html
+[24] PostgreSQL documentation. "Check Constraints", §5.5.1: "A check constraint is satisfied if the check
+     expression evaluates to true or the null value."
+     https://www.postgresql.org/docs/current/ddl-constraints.html
+[25] Codd. "Extending the Database Relational Model to Capture More Meaning." ACM TODS 4(4), 1979.
+[26] Mills, Martin, Burbank, Kasch. "Network Time Protocol Version 4." RFC 5905, 2010.
+[27] PostgreSQL documentation. "Trigger Procedures" — a BEFORE row trigger returning NULL skips the row;
+     in a BEFORE DELETE trigger `NEW` is null.
+     https://www.postgresql.org/docs/current/trigger.html
+[28] Neuman, McFarland, et al. "The Kerberos Network Authentication Service (V5)." RFC 4120, 2005.
+
+Note on verification. Every reference above was fetched during this work; sources that could not be
+confirmed — primary CapTP/KeyKOS literature, a "clear signing" specification, a claimed append-only-
+signature paper, and the 2023 OWASP item numbering — were dropped rather than cited from recall. Cited test
+counts, migration numbers and measurements are reproducible with the commands in §9.6 on the commit named
+in §11.4; nothing in this paper is quoted from a previous session's log.
