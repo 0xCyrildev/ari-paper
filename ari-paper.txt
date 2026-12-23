@@ -470,6 +470,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e05-encoder-boundary.mts  # E-05: 9/9 expectations, spawns its own anvil
   node --import tsx scripts/e06-rlp-oracle.mts        # E-06: 239 rows, spawns its own anvil on a free port
   node --import tsx scripts/e07-approval-version.mts  # E-07: 29/29 expectations, uses the database above
+  node --import tsx scripts/e08-clock-verdicts.mts     # E-08: 25/25 expectations, uses the database above
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -511,10 +512,11 @@ A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produ
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
 
-A third session, 2026-12-23, on the same branch at `144b841`→`d48abe7`, produced E-06 (§9.11) and
-E-07 (§9.12), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against the same database;
-E-06's harness spawns its own anvil on a free ephemeral port, so no run can reuse another's spent
-nonces.
+A third session, 2026-12-23, on the same branch at `144b841`→`159d296`, produced E-06 (§9.11),
+E-07 (§9.12) and E-08 (§9.13), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
+the same database; E-06's harness spawns its own anvil on a free ephemeral port, so no run can
+reuse another's spent nonces, and E-08 patches `Date.now` (restored in a `finally`) while the
+database's `now()` stays untouched.
 
 8.3 Attack families and their state
 
@@ -740,6 +742,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e06-rlp-oracle.mts       → 239 rows, 0 failures, 3 divergences, rc=0
                                 [cast 1.8.1 + its own anvil on a free port]
   node --import tsx scripts/e07-approval-version.mts → 29/29 expectations, rc=0 [uses the database above]
+  node --import tsx scripts/e08-clock-verdicts.mts    → 25/25 expectations, rc=0 [uses the database above]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -1067,6 +1070,95 @@ rollback was not driven. Full run, script errors and residual limits in
 
 
 --------------------------------------------------------------------------------
+9.13 E-08 — expiry and revocation judgements are made by the database
+--------------------------------------------------------------------------------
+
+The claim under test (A21), and the experiment's contribution is to separate three clock roles
+the codebase routinely calls "the clock" — then make the two reachable ones disagree:
+
+  - **The judge** is SQL `now()`: `(expires_at <= now()) AS expired` in `verifyCredential`
+    and `verifyUserCredential`, `revoked_at IS NULL AND expires_at > now()` in
+    `activeScopes`, `expires_at <= now()` in `recordDecision`, and `AND expires_at > now()`
+    inside `spendApproval`'s consume statement. The TypeScript on either side only reads the
+    boolean the database computed — `Date.now` occurs **zero** times in the three verdict
+    modules, and none of the seven judging functions takes a clock parameter (arity
+    asserted).
+  - **The writer of the judged value** is the database for credentials — `now() + ($7 *
+    interval '1 millisecond')`, moved off `tx.startedAtMs` deliberately, as `credentials.ts`
+    states — and the **process** for approvals: `expiresAtMs = tx.startedAtMs + ttlMs` with
+    `startedAtMs = BigInt(Date.now())` (`tenant.ts:103`).
+  - **The runtime window clock** (`deps.nowMs`) writes ticket expiry, usage windows and the
+    risk subject, and judges only values it wrote itself (the re-seal lapse at
+    `authorize.ts:935` reads the `ticket_expires_at_ms` that `:768` wrote). It is pinned to a
+    fixed instant for the whole run and shown never to move.
+
+**Method.** `Date.now` — the process clock only; the database's `now()` is unreachable from
+the script — is patched ±2 h at every discriminating row, so the process view and the database
+view of the *same stored timestamp* are opposite, and each verdict is printed against both
+clocks. Where the process says *live* and the database *expired*, a refusal is the proof the
+database judged; where the process says *expired* and the database *live*, a success is.
+Controls run with the patch agreeing or absent, so a broken patch cannot masquerade as a
+result.
+
+**The property holds, both directions, on every verdict.** A 5 s credential refused
+`CREDENTIAL_EXPIRED` with the process an hour behind (process view: live); a 1 h credential
+accepted with the process two hours ahead (process view: expired) — agent and user paths
+alike. The *revocation write itself* executed under a patch an hour behind lands on the
+database clock: `|revoked_at − db now| < 5 s` while `|revoked_at − process now| > 55 min`.
+The verify under the patch returns `CREDENTIAL_REVOKED` with the process view reading *not yet
+revoked*, and `remainingActive` equals an independent `COUNT(*)` on the same predicate. An
+un-revoke is refused — *"… does not become live again"*. Through `authorize`, both an expired
+and a revoked credential end `DENIED [SCOPE_MISSING]` with zero tickets, because the kernel
+denies on the scopes the database withheld. Approval verdicts behave the same: a claim with
+the process two hours ahead is consumed while the process view reads expired; a claim with the
+process an hour behind after a real sleep is refused `APPROVAL_EXPIRED` while the process view
+reads live, the row stays `GRANTED` and unconsumed, and the refusal is witnessed critical. The
+pipeline mirrors all three shapes — a born-expired approval's decision is refused while the
+request stays `APPROVAL_PENDING`, the ahead-claim issues its ticket, the late-claim is `DENIED
+[APPROVAL_EXPIRED]` with no new ticket.
+
+**The qualification, dated here: approval expiry is the last two-clock write.** With the
+process clock two hours ahead at creation, the approval's stored lifetime on the row is
+`7230 s` = TTL (30 s) + skew (2 h), ±3 s — a process clock ahead of the database *extends*
+an approval's window by exactly the skew (fail-open on window length, bounded by the skew;
+the verdict itself stays database-side), and a clock behind shortens it (fail-closed).
+Credentials were moved off this pattern with a comment saying why; approvals were not. And
+because `014` freezes `expires_at` in both directions — *"approval … is not editable"* — the
+schema cannot correct a stretched window after the fact. The catalogue shows why the row can
+exist at all: both credential tables carry `expires_at > created_at` at INSERT, and
+`approval_requests` carries no constraint mentioning `expires_at` (0) — an approval's
+lifetime is guarded by `ttlMs > 0` at the application boundary and frozen afterwards, but not
+constraint-checked at insert. A born-expired row (negative stored lifetime) is the measured
+consequence of a lagging clock.
+
+One documentation drift, recorded rather than restated: `entities.ts`'s `activeScopes`
+comment still says `verifyCredential` answers "with the process clock", while
+`credentials.ts:216-217` computes the same verdict in SQL with `now()` — the code is the
+database clock, the comment describes the pre-fix design, and the comment's own argument
+(direction of divergence lands on refusal) still holds either way.
+
+`scripts/e08-clock-verdicts.mts`, **25/25 expectations, rc=0, run twice with identical
+verdicts**. Four script errors, each a wrong answer that looked like a result: a stray
+`let un revokeError` line (a syntax error, caught by typecheck before any run); a
+revocation-dating expectation that measured the gap between two reads rather than which clock
+wrote the value (rewritten to run the write itself under the patch); `remainingActive`
+expected to be 0 when it counts the agent's *other* live credentials (wrong expectation, now
+cross-checked against an independent count); and revocation views computed after
+`restoreClock()` through an expiry-polarity helper, printing `EXPIRED` for both clocks and
+proving nothing (fixed with a reversed-polarity helper computed while patched). All four in
+`experiments/RESULTS.md`.
+
+Limits. Skews of ±1–2 h in both directions, not every magnitude (verdicts are per-statement
+`now()` comparisons, so no magnitude changes their direction). `Date.now` only — a stepped or
+paused clock is not simulated; the census rows bound *which clock the code reads*
+independently of how the host clock misbehaves. The re-seal lapse check is census-classified
+as a runtime-window judgement, not re-measured under skew (E-02 measured the signer's clock).
+The interaction of a stretched window with quorum voting after the stretch is implied by the
+rows, not driven end-to-end. `spendApproval`'s refusal detail for an expired `GRANTED` row
+reads "expired while pending" — observed wording, not analysed for operator impact.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -1162,7 +1254,13 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             it (E-07, §9.12 — 29/29: refused at the ACTIVE gate
                                             after a rollback, digest-mismatch once the gate is
                                             satisfied, row frozen, token claim, and the binding
-                                            proved symmetric by restoring the version).
+                                            proved symmetric by restoring the version);
+                                            expiry and revocation verdicts that follow the
+                                            database when the process clock is patched ±2 h
+                                            against it (E-08, §9.13 — 25/25, both directions,
+                                            agent and user, unit and pipeline; the approval
+                                            TTL's residual process-stamped write dated as a
+                                            qualification).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

@@ -20,7 +20,7 @@ changed between sessions).
 | E-05 | Calldata encoder refuses the top of the range, not just negatives | **DONE 2026-12-22 — 9/9, rc=0, boundary re-derived against `cast` and `anvil`** |
 | E-06 | RLP long-form boundaries against an independent oracle | **DONE 2026-12-23 — 239/239, rc=0, 3 recorded divergences (all Ari-stricter)** |
 | E-07 | An approval is bound to the policy version that produced it | **DONE 2026-12-23 — 29/29, rc=0, run twice with identical verdicts** |
-| E-08 | Expiry/revocation judgements are made by the database | pending |
+| E-08 | Expiry/revocation judgements are made by the database | **DONE 2026-12-23 — 25/25, rc=0, run twice with identical verdicts** |
 | E-09 | Unscoped row counts no longer hide behind history | pending |
 | E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | pending |
 | E-11 | Audit chain detects a deleted contiguous run | **DONE 2026-11-01 — cases a/b/e PASS, case (b) the stated ceiling** |
@@ -894,3 +894,187 @@ ticket it counted was already issued — a stale read, fixed by re-reading after
   sequence was not driven.
 - **The severity=info reactivation** is one code path read and observed once; whether an
   operator's alerting reads `justification` rather than severity is outside this repository.
+
+## E-08 — expiry and revocation judgements are made by the database
+
+**Property.** Every expiry and revocation *verdict* is made by the database, on the database's
+clock — no value the process clock can move changes a verdict. The experiment separates three
+clock roles the codebase routinely calls "the clock":
+
+1. **The judge.** SQL `now()` inside `verifyCredential` (`(expires_at <= now()) AS expired`,
+   `credentials.ts:216-217`), `verifyUserCredential` (`:475-476`), `activeScopes`
+   (`entities.ts:518`), `recordDecision` (`expires_at <= now() AS expired`, with a comment
+   saying why it is not the process clock) and `spendApproval` (the consume statement's
+   `AND expires_at > now()`, `approvals/index.ts:341`). The TypeScript on either side only
+   reads the boolean the database computed.
+2. **The writer of the judged value.** Credentials: the database — `now() + ($7 * interval
+   '1 millisecond')`, with `credentials.ts` stating it was moved off `tx.startedAtMs` for
+   exactly this reason. Approvals: **the process** — `expiresAtMs = tx.startedAtMs + ttlMs`
+   where `startedAtMs = BigInt(Date.now())` (`tenant.ts:103`). This run measures what that
+   two-clock write buys (below).
+3. **The runtime window clock.** `deps.nowMs` writes ticket expiry, the usage windows and the
+   risk plane's subject, and judges only values it wrote itself (the re-seal lapse at
+   `authorize.ts:935` reads the `ticket_expires_at_ms` that `authorize.ts:768` wrote). It is
+   pinned to a fixed instant here and shown never to move.
+
+**Threat and attacker capability.** A process whose clock has drifted, been deliberately
+set, or is being patched mid-run — the direction that matters historically (C9: "a lagging
+reader honour a credential the database had already retired") and the direction that matters
+for windows (a clock *ahead* extends whatever it stamps). The capability needed to *be* the
+process is not the point: the property is that the verdict layer is unreachable from any
+clock the caller or the host controls.
+
+**Method — the two clocks are made to disagree.** `Date.now` is patched (the process clock
+only; the database's `now()` is not reachable from the script) at every discriminating row,
+so the process view and the database view of the *same stored timestamp* are opposite, and
+the verdict is recorded against both. Where the process would say *live* and the database
+*expired*, a refusal proves the database judged; where the process would say *expired* and
+the database *live*, a success proves it. Controls run with the patch agreeing or absent, so
+a broken patch cannot masquerade as a result.
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `159d296`, Node v24.18.0, PostgreSQL in the
+`ari-postgres` container on `127.0.0.1:5435`, no chain (`simulation: null`), the security
+suite's own fixtures (`PipelineDeps`, keys, fixed `nowMs` = 2026-09-26T09:00Z). The policy's
+`transactionTtlSeconds` floor is 30 (schemas/policy.ts `min(30)`), so the pipeline approval
+worlds sleep 31 s; the unit-level approval rows call `requestApproval` directly with their
+own `ttlMs` (same code path, shorter parameter).
+
+**Procedure.** `scripts/e08-clock-verdicts.mts`, expectations written down before running:
+
+- **Census** (structural): `Date.now` occurrences in the three verdict modules; arity of the
+  seven judging functions (a clock parameter would show up); the catalogue
+  (`pg_get_constraintdef`) for the credential and approval tables' expiry constraints; and
+  the `entities.ts` doc comment vs the `credentials.ts` code.
+- **Credentials**: live controls (agent + user); patch control (agreeing direction); the
+  discriminating pair (process −1 h vs a database-expired row after a real 5.5 s sleep;
+  process +2 h vs a database-live row); the revocation *write* executed under the patch;
+  the discriminating revocation verify with `remainingActive` cross-checked by an
+  independent count; un-revoke; both verdicts through `authorize`.
+- **Approvals (unit)**: unpatched control; a born-expired approval (process −1 h at
+  creation); the two-clock write measured on the row with both edit directions attempted;
+  a claim with process +2 h; a claim with process −1 h after a real sleep.
+- **Approvals (pipeline)**: the same three shapes through `authorize` — born-expired
+  decision, claim ahead, claim expired (31 s).
+
+**Expected.** Every discriminating row follows the database, not the process: expired and
+revoked verdicts land with the process clock saying live; live verdicts land with the
+process clock saying dead; the revocation write ignores the patch; the born-expired
+approval's stored lifetime is negative; the stretched approval's stored lifetime is
+TTL + skew; both edit directions are refused; the pipeline mirrors the unit results; the
+close row shows `Date.now` restored and `deps.nowMs()` unmoved.
+
+**Actual.** **25/25, rc=0, run twice with identical verdicts.** Specifics:
+
+- **Census.** `Date.now` counts = 0, 0, 0 in `approvals/index.ts`, `credentials.ts`,
+  `entities.ts`. Arity exactly as expected (`verifyCredential` 3, `verifyUserCredential` 3,
+  `activeScopes` 2, `spendApproval` 4, `openApproval` 2, `recordDecision` 2,
+  `requestApproval` 2) — no judging function takes a clock. The catalogue: both credential
+  tables carry `expires_at > created_at` (2 checks), `approval_requests` carries no
+  constraint mentioning `expires_at` (0) — an approval's lifetime is not constraint-guarded
+  at INSERT (it is guarded by `ttlMs > 0` at the application boundary and frozen by `014`
+  afterwards), which is what lets the born-expired row below exist.
+- **Documentation drift, dated.** `entities.ts`'s `activeScopes` comment still says
+  `verifyCredential` "answers the same question with the process clock a few lines
+  earlier", while `credentials.ts:216-217` computes the same verdict in SQL with `now()`
+  (and `credentials.ts`'s own comment says the refusals "used to be decided by this
+  process's clock, and now are not"). The code is the database clock; the comment describes
+  the pre-fix design. Direction is safe either way — the comment itself notes divergence
+  lands on a refusal. A stale comment, not a defect.
+- **Credential expiry, both directions.** With the process an hour behind and the database
+  past the 5 s TTL: `CREDENTIAL_EXPIRED` for agent *and* user credentials while the process
+  view reads `live` (displayed per row: both clocks' verdicts and both timestamps). With
+  the process two hours ahead and the database inside a 1 h TTL: `ok` while the process
+  view reads `EXPIRED`. The patch control (agreeing direction) verifies cleanly, so the
+  machinery works under a patch in both cases.
+- **Revocation.** The *write* executed under the process clock an hour behind lands on the
+  database clock: `|revoked_at − db now| < 5 s` while `|revoked_at − process now| > 55 min`
+  — a process-dated write would have landed an hour in the past (and hit the
+  `revoked_at >= created_at` constraint on a freshly minted credential). The verify under
+  the patch returns `CREDENTIAL_REVOKED` with the process view reading *not yet revoked*;
+  `remainingActive` (2) equals an independent count of the agent's live credentials (the
+  world credential and the 1 h one — the 5 s one is expired, this one revoked).
+- **Un-revoke.** `UPDATE … SET revoked_at = NULL` refused — *"… was revoked at … and does
+  not become live again"* — value unchanged.
+- **Pipeline credential verdicts.** Under the patch: an expired credential and a revoked
+  credential each produce `DENIED [SCOPE_MISSING]` (the kernel denies on the scopes the
+  database withheld) with zero tickets.
+- **Born-expired approval.** Under the process clock an hour behind, `recordDecision`
+  refuses `APPROVAL_EXPIRED` while the process view shows 29 s of window left and the
+  database view shows the window closed an hour ago; the row is marked `EXPIRED`, the
+  refusal is witnessed critical carrying the code, and the stored lifetime is **negative**
+  (`expires_at < created_at`) — the asymmetry the catalogue row predicted.
+- **The two-clock write, measured on the row.** With the process clock two hours ahead at
+  creation, the approval's stored lifetime is `7230 s` = TTL (30 s) + skew (2 h), ±3 s.
+  **This is the finding-shaped observation of this experiment, dated here: approval expiry
+  is the last two-clock write** — `expires_at = tx.startedAtMs + ttlMs` (`Date.now`,
+  `tenant.ts:103`) *written* by the process and *judged* by SQL `now()`. A process clock
+  ahead of the database extends an approval's window by exactly the skew (fail-open on
+  window length, bounded by the skew; the verdict itself remains database-side); a clock
+  behind shortens it (fail-closed). Credentials were deliberately moved off this pattern
+  (`now() + interval`, `credentials.ts` says why); approvals were not. Both edit directions
+  are then refused by `014` — *"approval … is not editable: its humans are already voting on
+  these bytes"* — so the schema cannot correct a stretched window after the fact.
+- **Claim, both directions.** Process +2 h against a database-live window: consumed,
+  `CONSUMED`, while the process view reads `EXPIRED`. Process −1 h after a real sleep past
+  a 5 s TTL: refused `APPROVAL_EXPIRED` (detail *"expired while pending"* — recorded as
+  observed text: the row is `GRANTED`, the message names pending), row still `GRANTED` with
+  `consumed_at` null, critical event, while the process view reads `live`.
+- **Pipeline, the same three shapes.** Born-expired: `authorize` opens the approval under
+  the patch (negative stored lifetime), the human's decision is refused `APPROVAL_EXPIRED`,
+  the row is `EXPIRED`, and the request stays `APPROVAL_PENDING` with zero tickets. Claim
+  ahead: `TICKET_ISSUED`, `CONSUMED`, tickets = 1 — a process clock two hours dead could
+  not refuse a live window. Claim expired (31 s later, process behind): `DENIED
+  [APPROVAL_EXPIRED]`, request → `DENIED`, row `GRANTED` unconsumed, critical event, no new
+  ticket (still 1) — both clocks' views printed in the row.
+- **Close.** `Date.now === originalNow` (the original function identity, restored in the
+  `finally` as well), `deps.nowMs() === NOW` after ±2 h patches and 42 s of real sleep.
+
+**Implementation.** `scripts/e08-clock-verdicts.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `159d296`): `pnpm typecheck` RC=0
+(0 errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0**; `node --import tsx
+scripts/e08-clock-verdicts.mts` → **25/25, rc=0**, run twice with identical verdicts.
+
+**Verdict.** PASS — the property holds in both directions for credentials (expiry and
+revocation, agent and user, unit and pipeline) and for approval *verdicts*, with the process
+clock patched to disagree with the database at every discriminating row. Two qualifications
+are recorded rather than folded in: approval expiry is *judged* by the database but
+*written* by the process (the two-clock observation above), and one doc comment still
+describes the pre-fix design.
+
+**Script errors, each producing a wrong answer that looked like a result.**
+(1) A stray `let unrevokeError` line written with a space (`let un revokeError`) failed
+typecheck before any run — caught by the compiler, not by a green-looking output.
+(2) The revocation-dating row's first expectation was `|revoked_at − db now| < 1 s`
+measured *after* the call returned: it measured the gap between two reads (1287 ms, the
+revoke transaction's own work), not which clock wrote the value — the row was rewritten to
+run the *write itself* under the patch, which is the discriminating measurement it should
+have been.
+(3) `remainingActive` was expected to be 0 after revoking; it counts the agent's *other*
+live credentials (`revokeCredential` returns "what is still live for that agent"), which was
+2. The expectation was wrong, not the code; the row now cross-checks it against an
+independent `COUNT(*)` on the same predicate.
+(4) The revocation views were computed after `restoreClock()` (so the patch was not active
+in the display) through `views()`, whose polarity is expiry-shaped — a `revoked_at`
+timestamp read as an expiry printed `EXPIRED` for both clocks and proved nothing. Fixed by a
+dedicated `revokeViews` with reversed polarity, computed while the patch is active.
+
+**Residual limits.**
+- **Skew of ±1–2 h, not every magnitude.** Two offsets and both directions; a skewed clock
+  whose sign flips mid-transaction, or an offset larger than the TTL, is not run (the
+  verdicts are per-statement `now()` comparisons, so no magnitude changes their direction).
+- **`Date.now` only.** The patch moves the process clock; `performance.now`, a stepped
+  clock, or a paused-then-resumed container are not simulated. The property under test is
+  about which clock the *code* reads, and the census rows bound that independently of how
+  the host clock misbehaves.
+- **One approval TTL shape per row** (30 s policy floor, 5 s direct); the interaction of a
+  stretched window with quorum voting *after* the stretch (does a human's decision arrive
+  inside the real or the stretched window — `recordDecision` judges SQL-side, so the answer
+  follows the stored value) is implied by the rows but not driven end-to-end.
+- **The re-seal lapse check** (`authorize.ts:935`, `deps.nowMs` judging a `deps.nowMs`
+  value) is census-classified as a runtime-window judgement, not re-measured: E-02 measured
+  the signer's clock, and this experiment's close row pins `deps.nowMs` but does not drive
+  the re-seal path under skew.
+- **`spendApproval`'s refusal detail** for an expired `GRANTED` row reads *"expired while
+  pending"* — observed text, recorded as wording, not analysed for operator impact.
