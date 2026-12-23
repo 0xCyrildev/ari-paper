@@ -473,6 +473,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e08-clock-verdicts.mts     # E-08: 25/25 expectations, uses the database above
   node --import tsx scripts/e09-unscoped-counts.mts    # E-09: 11/11 expectations, uses the database above
   node --import tsx scripts/e10-skipped-tests.mts      # E-10: 9/9 expectations, spawns vitest four times
+  node --import tsx scripts/e12-kernel-cycle.mts       # E-12: 8/8 expectations, imports the kernel under a resolution logger
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -514,14 +515,15 @@ A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produ
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
 
-A third session, 2026-12-23, on the same branch at `144b841`→`5aa5365`, produced E-06 (§9.11),
-E-07 (§9.12), E-08 (§9.13), E-09 (§9.14) and E-10 (§9.15), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
+A third session, 2026-12-23, on the same branch at `144b841`→`9383def`, produced E-06 (§9.11),
+E-07 (§9.12), E-08 (§9.13), E-09 (§9.14), E-10 (§9.15) and E-12 (§9.16), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
 the same database; E-06's harness spawns its own anvil on a free ephemeral port, so no run can
 reuse another's spent nonces, E-08 patches `Date.now` (restored in a `finally`) while the
 database's `now()` stays untouched, E-09 measures the database's accumulated history
-(30,460 requests / 267,066 events at its start) rather than assuming a clean one, and E-10
+(30,460 requests / 267,066 events at its start) rather than assuming a clean one, E-10
 spawns four single-file `vitest` runs from inside its script (two of them deliberate red
-runs, one holding port 8561).
+runs, one holding port 8561), and E-12 imports the kernel under a module-resolution logger
+whose temp log is deleted in a `finally`.
 
 8.3 Attack families and their state
 
@@ -750,6 +752,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e08-clock-verdicts.mts    → 25/25 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e09-unscoped-counts.mts   → 11/11 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e10-skipped-tests.mts     → 9/9 expectations, rc=0 [spawns vitest four times]
+  node --import tsx scripts/e12-kernel-cycle.mts      → 8/8 expectations, rc=0 [imports the kernel under a resolution logger]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -1330,6 +1333,77 @@ verdicts**; full row list in `experiments/RESULTS.md`.
 
 
 --------------------------------------------------------------------------------
+9.16 E-12 — what the chain-core ↔ schemas cycle costs, and whether the kernel lost
+          a rule
+--------------------------------------------------------------------------------
+
+The evidence-map's seventh open question (A37): the workspace has a cyclic dependency
+between `chain-core` and `schemas`, pnpm says so at every install — what does it *cost*,
+and is there a rule the kernel can no longer enforce because the schema package now
+imports the adapter layer? The threat is a *drifted boundary*: §12 states that
+`policy-engine` and `transaction-engine` import nothing from `intent-engine`,
+`risk-engine`, `simulation`, `ledger` or `signing`, because *"that import graph is the
+statement 'the LLM is not the security boundary'"* — and claims the rule is *enforced by
+lint*. A cycle is how a boundary quietly reopens: an edge nobody decided on enters the
+kernel's closure, and if the enforcement is only a sentence in a document, the growth is
+silent. The capability being tested is a *future commit's*: what could be added today
+without any check noticing?
+
+**The cycle is real but one-sided.** Both directions are declared in `package.json`, and
+`pnpm install --frozen-lockfile --dry-run` prints the warning naming both packages — but
+only one carries traffic. `schemas → chain-core` is live: `contracts.ts:19` imports
+`ChainFamily` and `ChainTransactionDigest` **without `type`**, and both are runtime zod
+values (`z.enum`, `.brand()`) in `chain-core` — reached through `schemas/index.ts`'s
+re-export of `contracts.js`, so the barrel every consumer loads pulls the adapter
+contract. The other direction is a **declared dependency nothing imports**: 0 import
+sites across `chain-core`'s source (one comment mentions it), introduced by `7761aea`
+(2026-10-27). The graph is enumerated by DFS: **exactly one cycle**,
+`schemas → chain-core → schemas`, and removing the unused declaration leaves **0** — the
+whole pnpm warning is one dead edge, a one-line deletion.
+
+**What the kernel kept.** Two independent closures. At the package level, transitive
+closure from each kernel package over workspace edges contains `chain-core` and **none**
+of the five forbidden peripherals, **neither** `chain-evm` nor `chain-sui`. At runtime —
+a module-resolution logger registered before `import('@ari/policy-engine')`, which
+records every specifier that resolves — **258 resolutions** include `chain-core`,
+`schemas` and `transaction-engine` and **none of the six excluded packages**. And the
+property the rule exists to protect survives: `chain-core` imports no filesystem, socket,
+HTTP or fetch, its only external dependency is zod, so *"evaluation has no I/O to be
+surprised by"* still holds with the adapter contract inside the closure. What changed is
+not capability but **watched-ness**: `chain-core` is now an edge nobody's check looks at.
+
+**What the kernel lost: enforcement.** §12's rule — *"Dependency rule, enforced by
+lint"* — dates to the baseline commit `eca6f3f` (2026-09-25), and the sentence is still
+in today's docs (the negative control). Against it, every enforcement surface that could
+exist was counted: a `lint` script in any workspace `package.json` — **0**; an
+eslint/biome/oxlint dependency — **0**; a linter config file — **none**; a CI workflow —
+`.github/workflows` doesn't exist; a test naming the rule's own vocabulary
+(`intent-engine`) — **none**. **0 of 5.** No linter file has ever been in the tree
+(`git log --all --diff-filter=A` over eslint/biome paths: no match), so the rule has
+never been enforced by anything — it holds because nobody has violated it. The check the
+docs promise is this experiment's own closure rows.
+
+**Two script errors, both in assertions rather than measurements.** The cycle-membership
+check tested bare `'schemas'`/`'chain-core'` against arrays holding
+`'@ari/schemas'`/`'@ari/chain-core'` — substring-in-array on the wrong string, failing a
+row whose DFS was correct. And the runtime row called `loaded('@ari/chain-core')` while
+the helper already prefixes `'@ari/'`, double-prefixing so *every* check was false and
+the row read "none loaded" against a log containing all three; a probe script printing
+the raw log lines isolated it. Both fixed in the assertion, not in the expectation.
+
+Limits: the runtime closure measures one import path (the package-level row covers the
+static worst case from both kernel roots); the 5-surface census is the list the docs'
+own phrase implies, checked by existence rather than by running each surface; `git log -S`
+dates the sentence, not the intent behind it; the graph is built from `workspace:*`
+edges, so a cycle through an external package would not appear (none exists — both
+packages' only non-dev dependency is zod). `scripts/e12-kernel-cycle.mts`, **8/8
+expectations, rc=0, run three times with identical verdicts**; gates: typecheck RC=0,
+unit 572/572, security 276/276 (first attempt hit the documented `audit.test.ts:499`
+30 s load flake at load average 6.2 — single-file control 21/21 in the same window, full
+re-run green); full row list in `experiments/RESULTS.md`.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -1445,7 +1519,14 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             cause (E-10, §9.15 — 9/9: census of 54 files,
                                             control 12/12 green, inversion
                                             `12 skipped (12)` from the missing chain key,
-                                            7 of the 12 titles security-shaped).
+                                            7 of the 12 titles security-shaped);
+                                            the kernel's import boundary re-derived from
+                                            both closures and the docs' enforcement claim
+                                            measured against its surfaces (E-12, §9.16 —
+                                            8/8: package and runtime closures exclude all
+                                            five forbidden peripherals, chain-core I/O-free,
+                                            1 cycle from 1 dead edge, "enforced by lint"
+                                            has 0 of 5 surfaces).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

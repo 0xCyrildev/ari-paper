@@ -24,7 +24,7 @@ changed between sessions).
 | E-09 | Unscoped row counts no longer hide behind history | **DONE 2026-12-23 — 11/11, rc=0, run twice with identical verdicts; committed `3b2be6f`, pushed** |
 | E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | **DONE 2026-12-23 — 9/9, rc=0, run twice with identical verdicts; committed `5aa5365`, pushed** |
 | E-11 | Audit chain detects a deleted contiguous run | **DONE 2026-11-01 — cases a/b/e PASS, case (b) the stated ceiling** |
-| E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | pending |
+| E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | **DONE 2026-12-23 — 8/8, rc=0, run three times with identical verdicts; committed `9383def`, pushed** |
 
 ---
 
@@ -1361,3 +1361,129 @@ not relaxed away from it.
 - **The transcript is machine-local history** (`~/.qoder/…`); if that file is ever cleaned,
   the history row fails loudly with the missing path rather than passing quietly — the
   documentary half would then need re-sourcing from wherever the record moved.
+
+## E-12 — what the `chain-core ↔ schemas` cycle costs, and whether the kernel lost a rule
+
+**Property.** Open question 7 (A37): *what does the cycle cost: is there a rule the
+kernel can no longer enforce because the schema package now imports the adapter layer?*
+
+**Threat and attacker capability.** No adversary: the threat is a *drifted boundary*. The
+architecture states that `policy-engine` and `transaction-engine` import nothing from
+`intent-engine`, `risk-engine`, `simulation`, `ledger` or `signing` — *"that import graph
+is the statement 'the LLM is not the security boundary'"* — and claims the rule is
+*enforced by lint*. A cyclic workspace dependency is how a boundary quietly reopens: the
+kernel's closure can grow an edge nobody decided on, and if the enforcement is only a
+sentence in a document, the growth is silent. The attacker capability being tested is
+therefore a *future commit's*: what could be added today without any check noticing?
+
+**Method — three claims, each measured rather than argued.**
+
+1. **The cycle's shape.** pnpm warns about it at install; but a cycle needs two edges and
+   only one may carry traffic. The workspace graph is computed from `package.json`
+   dependencies, every elementary cycle enumerated by DFS, and the graph re-computed with
+   the suspect declaration removed — if one deletion ends every cycle, the warning is
+   about dead weight, not design. Each direction checked separately: import sites in
+   `chain-core`'s source for the `→ schemas` edge; the `contracts.ts` import line, its
+   type-only-ness, and the barrel re-export for the `→ chain-core` edge.
+2. **What the kernel's closure now contains.** Two independent measurements: a
+   *package-level* transitive closure from each kernel package over workspace edges, and a
+   *runtime* closure — a module-resolution logger (an ESM loader hook) records every
+   specifier that resolves while `@ari/policy-engine` is imported. Plus the property the
+   rule exists to protect: `chain-core` itself must carry no I/O.
+3. **The enforcement the docs claim.** The `enforced by lint` phrase found in
+   `docs/ARCHITECTURE.md` §12 and its introducing commit located with `git log -S`; then
+   every enforcement surface that could exist, counted: a `lint` script in any workspace
+   `package.json`, an eslint/biome/oxlint dependency, a linter config file, a CI workflow,
+   a test naming the rule's own vocabulary (`intent-engine`). The claim still being in
+   today's docs is the negative control — the check is of enforcement, not of the sentence.
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `5aa5365` (script committed with the
+gates), Node v24.18.0.
+
+**Procedure.** `scripts/e12-kernel-cycle.mts`, expectations written down before running.
+The runtime-closure row registers a loader hook in-process, imports the kernel, reads the
+resolution log and deletes its temp directory in a `finally`.
+
+**Expected.** Both edges declared + pnpm warns; 0 import sites for `chain-core → schemas`
+with its introducing commit findable; the live edge value-level through the barrel;
+package closure containing `chain-core` but none of the five forbidden packages and
+neither adapter implementation; runtime closure same shape over 258-ish resolutions;
+`chain-core` I/O-free with zod its only external dependency; the lint claim in docs with
+findable origin but **0 of 5** enforcement surfaces; exactly 1 cycle, 0 after pruning.
+
+**Actual.** **8/8, rc=0, run three times with identical verdicts.** Specifics:
+
+- **Cycle: both edges declared, pnpm warns.** `edge schemas→chain-core=true`,
+  `edge chain-core→schemas=true`; `pnpm install --frozen-lockfile --dry-run` prints
+  *"There are cyclic workspace dependencies: … chain-core, … schemas"* (rc=0).
+- **The other edge carries no traffic.** **0 import sites** across `chain-core`'s three
+  source files; 1 comment mention (its own doc comment referencing schemas' `EvmAddress`);
+  the declaration was introduced by **`7761aea`** (2026-10-27, the bytes-ticket commit) —
+  one commit touches the edge.
+- **The live edge is runtime, through the barrel.** `contracts.ts:19`:
+  `import { ChainFamily, ChainTransactionDigest } from '@ari/chain-core';` — not
+  type-only; both symbols are `z.enum`/`.brand()` zod schemas (runtime values) in
+  `chain-core/src/adapter.ts`; `schemas/src/index.ts` re-exports `contracts.js`, so every
+  consumer of the schema barrel loads the adapter contract.
+- **Package closure.** `policy-engine → {schemas, transaction-engine, chain-core, …}` and
+  `transaction-engine → {schemas, chain-core, …}`: `chain-core` in both, **forbidden in
+  closure: none**, **implementations in closure: none** (`chain-evm`/`chain-sui` absent).
+- **Runtime closure (independent measurement).** A resolution logger registered before
+  `import('@ari/policy-engine')` recorded **258 resolutions**, including
+  `chain-core=true, schemas=true, transaction-engine=true` (as bare specifier or resolved
+  path — tsx rewrites some before the hook sees them), and **no forbidden peripheral, no
+  adapter implementation**.
+- **Purity.** **0 I/O imports** in `chain-core` (fs/net/http/child_process/fetch scan);
+  its only external dependency is `zod`.
+- **The lint claim: 0 of 5 surfaces.** Claim present in today's docs, origin commit
+  findable (`eca6f3f`, the 2026-09-25 baseline: *"Dependency rule, enforced by lint"*).
+  But: `lint` script in **0** package.jsons; eslint/biome/oxlint dependency in **0**;
+  linter config files **none** (no eslint.config/biome.json/.eslintrc/.oxlintrc);
+  `.github/workflows` **none**; boundary test naming `intent-engine` **none**.
+- **One cycle, zero after pruning.** DFS finds exactly `schemas → chain-core → schemas`;
+  removing `chain-core → schemas` (the unused declaration) leaves **0** cycles.
+
+**Implementation.** `scripts/e12-kernel-cycle.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `9383def`): `pnpm typecheck`
+RC=0; `pnpm test:unit` **572/572, 32 files, rc=0**; `pnpm test:security` first attempt
+**1 failed — the documented `audit.test.ts:499` 30 s load flake** (box load average 6.2),
+single-file control `vitest run tests/security/audit.test.ts` **21/21 rc=0** in the same
+window, full re-run **276/276, 16 files, rc=0, 0 skipped**.
+
+**Verdict.** Answer to open question 7, in two halves. *What the kernel kept:* the
+boundary the rule states still holds — both closures (package-level and runtime) exclude
+all five forbidden peripherals and both adapter implementations, and `chain-core` itself
+is I/O-free contract + zod, so *"evaluation has no I/O to be surprised by"* survives the
+cycle. The cycle's cost is not capability but **enforcement**: `chain-core` (the adapter
+contract) is now inside the kernel's closure as a decided-but-unwatched edge, and the
+docs' claim that the rule is *enforced by lint* is **enforced by nothing** — 0 of 5
+surfaces exist. The rule holds because nobody has violated it. And the whole pnpm warning
+is **one dead edge**: `chain-core → schemas` is a declared dependency with 0 import sites;
+deleting it ends every cycle. So the fix is a one-line deletion, and the check the docs
+promise is this script's closure rows.
+
+**Script errors, each producing a wrong answer that looked like a result.** Two, both in
+row assertions rather than measurements: (1) the cycle-membership check tested bare
+`'schemas'`/`'chain-core'` against arrays holding `'@ari/schemas'`/`'@ari/chain-core'` —
+substring-in-array on the wrong string, failing a row whose underlying DFS was correct;
+(2) the runtime row called `loaded('@ari/chain-core')` while the helper already prefixes
+`'@ari/'`, double-prefixing so *every* check was false and the row read "none loaded"
+against a log that contained all three. A probe script printing the raw log lines
+isolated (2); both were fixed in the assertion, not in the expectation.
+
+**Residual limits.**
+- **The runtime closure measures one import path** (`@ari/policy-engine`); other entry
+  points (e.g. `transaction-engine` first) could load more, though the package-level row
+  covers the static worst case from both kernel roots.
+- **The 5-surface enforcement census is a finite list**, not a proof no other mechanism
+  exists; it is the list the docs' own phrase implies (a linter, its config, its CI hook,
+  or a test), and each surface was checked by existence, not by running it.
+- **`git log -S` on the lint phrase finds the commit that added it**, not the intent; the
+  claim's date (2026-09-25 baseline) is recorded as history, not as a commitment that a
+  linter ever existed — no lint file has ever been in the tree (checked: no
+  `--diff-filter=A` match for eslint/biome paths across all refs).
+- **The pnpm warning is pnpm's**, reproduced with `--dry-run` so the run never mutates
+  `node_modules`; the DFS graph comes from `package.json` `workspace:*` edges only, so a
+  dependency cycle through an *external* package would not appear (none exists: both
+  packages' only external deps are zod and dev tooling).
