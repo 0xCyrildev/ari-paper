@@ -469,6 +469,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e03-double-settle.mts  # E-03: 10/10 expectations, uses the database above
   node --import tsx scripts/e05-encoder-boundary.mts  # E-05: 9/9 expectations, spawns its own anvil
   node --import tsx scripts/e06-rlp-oracle.mts        # E-06: 239 rows, spawns its own anvil on a free port
+  node --import tsx scripts/e07-approval-version.mts  # E-07: 29/29 expectations, uses the database above
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -510,9 +511,10 @@ A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produ
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
 
-A third session, 2026-12-23, on the same branch at `144b841`→`9455699`, produced E-06 (§9.11), run
-with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0; its harness spawns its own anvil on a free
-ephemeral port, so no run can reuse another's spent nonces.
+A third session, 2026-12-23, on the same branch at `144b841`→`d48abe7`, produced E-06 (§9.11) and
+E-07 (§9.12), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against the same database;
+E-06's harness spawns its own anvil on a free ephemeral port, so no run can reuse another's spent
+nonces.
 
 8.3 Attack families and their state
 
@@ -737,6 +739,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e05-encoder-boundary.mts → 9/9 expectations, rc=0 [cast + its own anvil]
   node --import tsx scripts/e06-rlp-oracle.mts       → 239 rows, 0 failures, 3 divergences, rc=0
                                 [cast 1.8.1 + its own anvil on a free port]
+  node --import tsx scripts/e07-approval-version.mts → 29/29 expectations, rc=0 [uses the database above]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -974,6 +977,96 @@ behaviour of one node, not a claim about every client.
 
 
 --------------------------------------------------------------------------------
+9.12 E-07 — an approval is bound to the policy version that produced it
+--------------------------------------------------------------------------------
+
+The evidence-map's open question, verbatim: does an approval made under policy version n still
+redeem after a rollback to n−1? — the case where a payment a human approved under one version of
+the rules is presented after the operator has moved the rules back. Rollback is a *normal*
+operation in this design: `activateVersion` requires only a justification of ten or more
+characters on a downgrade or a reactivation, not a privilege. The adversary is not the person
+who rolls back; it is whoever gets to choose which version's rules the final signature obeys.
+
+The answer is no, and it is enforced by four commitments in four packages. Each was measured
+with the others held constant — the same structure as E-03:
+
+  - **The pipeline's ACTIVE gate** (`authorize.ts:318-321`): every `authorize` call loads the
+    *grant's* pinned policy version and refuses — "the governing policy version is not active" —
+    before evaluation when that version is not ACTIVE. After a rollback the approval's version
+    is SUPERSEDED, so redemption never reaches the approval at all. The refusal writes no state
+    transition (the request stays `APPROVAL_PENDING`), spends nothing (the approval stays
+    `GRANTED`, `consumed_at` null), and issues zero tickets. A fresh request under the dead pin
+    is refused with the same sentence and no request row is written: the gate is not
+    approval-specific, and a rollback disables the grant's *entire* authority until an operator
+    repins it.
+  - **The digest** (`transaction-engine/src/index.ts:97`): `canonicalize` injects
+    `__policyVersion` into the hashed bytes, so the approved digest commits to the version that
+    produced it. With the gate satisfied (the grant repinned to the active version) and a fresh
+    idempotency key for the identical payment, the pipeline returns
+    `DENIED [APPROVAL_DIGEST_MISMATCH]`, the approval stays unconsumed, and the refusal is
+    witnessed as `approval.claim_refused` at severity `critical` carrying the code. The two
+    digests being compared differ *only* at `__policyVersion`: `requestId` and `idempotencyKey`
+    are `DELIBERATELY_NOT_IN_DIGEST`, which is what makes the isolation row exact.
+  - **The row freeze** (migration `014`): `policy_version_id`, digest and every other
+    voting-relevant column cannot be rewritten under the approval's voters — a direct
+    `UPDATE … SET policy_version_id` fails with "… is not editable: its humans are already
+    voting on these bytes", and the stored value is unchanged.
+  - **The token** (`approvals/src/token.ts:63-76`): the HMAC input names `policyVersionId` as
+    its own field; opening the token and reading the claim back gives the same version as the
+    row.
+
+A fifth commitment was **discovered by this experiment's first run**: the request row's stored
+digest. After the repin, retrying the *same* request with its token does not reach
+`spendApproval` at all — `recordRequest` throws `idempotency conflict: same key, different
+transaction` (`entities.ts:363`), the tenant transaction rolls back, and the measured state
+afterwards is unchanged. Because the un-digested ids are the only thing that differs, a moved
+policy version changes the digest of the *same payment*, so a pending request cannot be
+re-canonicalised under another version. The property holds; the shape of the refusal is an
+exception rather than a result — fail-closed, but by throw. In production that path reaches
+fastify's error handler and answers `500 {code:'INTERNAL'}` with no audit event for the
+attempt (the transaction rolled back). That HTTP mapping is read-derived from
+`routes.ts:153-183`, not executed here.
+
+**Each line of defence measured with the other removed.** With the pipeline gate entirely
+absent — a direct `claimApproval`, the exported claim path — the wrong version's digest is
+refused while the row stays `GRANTED`, the approved digest *succeeds* (so `spendApproval`
+consults no policy-version status; layer 1 is the only status gate), and the replay is refused
+`APPROVAL_ALREADY_CONSUMED`. The spent approval still yields no ticket through the real
+pipeline, because the gate is upstream of the claim. The composition is what holds, and both
+halves are visible separately.
+
+**The binding is symmetric, and not to the clock.** After the rollback, reactivating v2 —
+justification required and recorded — makes the original approval redeem: `TICKET_ISSUED`,
+digest equal to the approval row, `CONSUMED`, one ticket. An approval is neither portable to
+another version nor permanently dead: it governs exactly while its own version does. The
+recovery control (the fresh $500 candidate refused under the dead pin, then succeeding with
+`TICKET_ISSUED` after the repin) isolates the pin as the only variable.
+
+Two witness observations. The rollback activation is `policy.activated` at severity `warning`
+with a 40-char justification on the row. The *restore* activation is `severity=info` — the code
+sets `warning` only for widening or a number-downgrade, and reactivating a newer version is
+neither — so the justification exists on the row while the event that reads backwards is not
+flagged by severity.
+
+`scripts/e07-approval-version.mts`, **29/29 expectations, rc=0, run twice with identical
+verdicts**, four fresh orgs (control, Q3, isolation, restore) sharing the security suite's own
+`PipelineDeps`, keys and fixed clock, so any difference from that suite is the variable under
+test rather than fixture drift. Two script errors, each producing a wrong answer that looked
+like a result: the Q3a row had assumed `spendApproval` was next after the repin (the throw was
+uncaught and killed the run; the row was split into the throw and the clean fresh-key
+measurement, with the discovery dated rather than folded into the original prediction), and the
+control's consumed-row assertion read the approval row captured before the redemption.
+
+Limits. In-process, not over HTTP. One policy shape (quorum 1, `amount_gt`, delegated mode, no
+risk or simulation arm); a `usd_gte` policy, a quorum of two or a failing risk provider each
+change the path around the binding, not the binding itself, but none was run. Expiry was never
+crossed — every claim happened inside the 900-second window, so the interaction between rollback
+and an *expired* approval is untested (it should only add a refusal). Approver voting after the
+rollback was not driven. Full run, script errors and residual limits in
+`experiments/RESULTS.md`.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -1064,7 +1157,12 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             the RLP encoder and reader at every long-form boundary
                                             (E-06, §9.11 — 239 rows against foundry's cast/anvil,
                                             spec-written harness byte-equal to the oracle, and the
-                                            historical oracle bug re-inverted 18/18).
+                                            historical oracle bug re-inverted 18/18);
+                                            an approval bound to the policy version that produced
+                                            it (E-07, §9.12 — 29/29: refused at the ACTIVE gate
+                                            after a rollback, digest-mismatch once the gate is
+                                            satisfied, row frozen, token claim, and the binding
+                                            proved symmetric by restoring the version).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

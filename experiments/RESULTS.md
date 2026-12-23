@@ -19,7 +19,7 @@ changed between sessions).
 | E-04 | A re-encoded payload does not inherit the sealed digest | **DONE 2026-12-22 — Part B enforced; 21/21 across three vectors, rc=0** |
 | E-05 | Calldata encoder refuses the top of the range, not just negatives | **DONE 2026-12-22 — 9/9, rc=0, boundary re-derived against `cast` and `anvil`** |
 | E-06 | RLP long-form boundaries against an independent oracle | **DONE 2026-12-23 — 239/239, rc=0, 3 recorded divergences (all Ari-stricter)** |
-| E-07 | An approval is bound to the policy version that produced it | pending |
+| E-07 | An approval is bound to the policy version that produced it | **DONE 2026-12-23 — 29/29, rc=0, run twice with identical verdicts** |
 | E-08 | Expiry/revocation judgements are made by the database | pending |
 | E-09 | Unscoped row counts no longer hide behind history | pending |
 | E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | pending |
@@ -740,3 +740,157 @@ reader reconstructs from truncation.
   mutation set is chosen, not exhaustive; trailing-byte acceptance at the node is one observed
   behaviour of anvil 1.8.1, not a claim about every client.
 - **anvil, not a mainnet node** (same reason as E-05: public-gateway measurements [2026-09-29]).
+
+## E-07 — an approval is bound to the policy version that produced it
+
+**Property.** The evidence-map's open question, verbatim: *does an approval made under policy
+version n still redeem after a rollback to n−1?* The design answer is spread across four
+commitments in four places, and the property is that all four name the same version:
+
+1. **The pipeline's ACTIVE gate** (`apps/api/src/authorize.ts:318-321`): every `authorize` call
+   loads the *grant's* pinned policy version and refuses — "the governing policy version is not
+   active" — before evaluation when that version is not ACTIVE. Rollback makes the approval's
+   version SUPERSEDED, so redemption never reaches the approval.
+2. **The digest** (`transaction-engine/src/index.ts:97`): `canonicalize` injects
+   `__policyVersion` into the hashed bytes, so the approved digest commits to the version;
+   `spendApproval` refuses a presented digest that differs (`APPROVAL_DIGEST_MISMATCH`).
+3. **The approval row** (migration `014`): `policy_version_id`, digest and every other
+   voting-relevant column are frozen under the voters — only `status` and `consumed_at` move.
+4. **The approval token** (`approvals/src/token.ts:63-76`): the HMAC input names
+   `policyVersionId` as its own field.
+
+A fifth commitment was *discovered by this experiment's first run*: the request row's stored
+digest (below, Q3a).
+
+**Threat and attacker capability.** An operator (or an attacker who is one) who rolls a policy
+back — the legitimate incident response — while approvals are outstanding; and an agent holding a
+valid approval token who presents it after the ground has moved. The question is whether a
+payment a human approved under one version of the rules can be signed under a different version's
+rules, either by reusing the pending request or by presenting the same token elsewhere. Rollback
+is a *normal* operation (it costs a justification, not a privilege), so the sequence is not
+adversarial in origin; the adversary is the one who chooses which version's rules the signature
+finally obeys.
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `d48abe7`, Node v24.18.0, PostgreSQL in the
+`ari-postgres` container on `127.0.0.1:5435` (schema replayed by prior suite runs), no chain
+(`simulation: null`, the pipeline test's own configuration). The script drives `authorize` in
+process with the security suite's own fixtures — the same `PipelineDeps`, keys and fixed clock
+`tests/security/pipeline.test.ts` uses — so any difference from that suite is the variable under
+test, not fixture drift.
+
+**Procedure.** `scripts/e07-approval-version.mts`, four worlds, expectations written down before
+running:
+
+- **Control** (no rollback): v1 created+activated, v2 proposed+activated, grant pinned to v2;
+  a $2,000 payment asked and granted under v2; the token opened and its claims read back;
+  redemption; digest equality across ticket, approval row and `computeDigest(·, v2)`; the
+  canonical strings compared field-for-field.
+- **Q3** (the question): the same setup, approval granted, then rollback — activate v1 with a
+  written justification — and the original retry with its token; the refusal's side effects
+  (request state, approval row, tickets); a fresh request under the dead pin; the grant repinned
+  to v1 (one variable flipped); the same token presented again against a *fresh key for the same
+  payment*; the recovery control.
+- **Isolation**: layer 2 alone (a direct `claimApproval` with the wrong version's digest, then
+  the right one, then a replay) with the pipeline gate entirely absent; and the spent approval
+  presented to the real pipeline.
+- **Restore**: rollback, then reactivate v2 with a justification, then redeem the original.
+- **Freeze**: a direct `UPDATE` of the approval's `policy_version_id`.
+
+**Expected.** Control redeems with all records equal; rollback → REFUSED at the gate with nothing
+written or spent; the repinned fresh-key presentation → `DENIED [APPROVAL_DIGEST_MISMATCH]` with
+the approval unconsumed and a critical event; the recovery request → TICKET_ISSUED; the bypassed
+claim spends and the replay is refused; the restored version redeems; the UPDATE is refused.
+
+**Actual.** **29/29, rc=0, run twice with identical verdicts.** Every expectation above met. The
+specific measurements:
+
+- The answer to the question is **no**: after the rollback the same token is refused at the
+  ACTIVE gate — `REFUSED — "the governing policy version is not active"` — the request stays
+  `APPROVAL_PENDING` (a REFUSED writes no transition), the approval stays `GRANTED` with
+  `consumed_at` null, and zero tickets exist. A fresh $500 under the dead pin is refused with the
+  same sentence and no request row is written: the gate is not approval-specific, a rollback
+  disables the grant's *entire* authority until an operator repins it.
+- **Q3a — the discovery.** After repinning the grant to v1, retrying the *same* request with its
+  token does not reach `spendApproval` at all: `recordRequest` throws
+  `idempotency conflict: same key, different transaction` (`entities.ts:363` compares the stored
+  digest against the recomputed one), the tenant transaction rolls back, and the measured state
+  afterwards is unchanged — request `APPROVAL_PENDING`, approval `GRANTED`, tickets 0. The
+  binding here is the **request row's stored digest**: because `requestId` and `idempotencyKey`
+  are `DELIBERATELY_NOT_IN_DIGEST`, a moved policy version changes the digest of the *same
+  payment*, so a pending request cannot be re-canonicalised under another version. The property
+  holds; the *shape* of the refusal is an exception rather than a result — fail-closed, but by
+  throw. In production that path reaches fastify's error handler (`routes.ts:153-183`) and
+  answers `500 {code:'INTERNAL'}` with no audit event for the attempt (the transaction rolled
+  back) — the HTTP mapping is **read-derived**, not executed here.
+- **Q3b — layer 2 measured cleanly.** A fresh idempotency key for the identical payment (same
+  amount, recipient, wallet, replay fields; only the un-digested ids differ) with the same token:
+  the isolation row proves `computeDigest(fresh, v2)` equals the approved digest and
+  `computeDigest(fresh, v1)` does not — the two digests differ *only* at `__policyVersion` — and
+  the pipeline returns `DENIED [APPROVAL_DIGEST_MISMATCH]`, the approval stays `GRANTED`, the
+  fresh request ends `DENIED`, the refusal is witnessed as `approval.claim_refused` at severity
+  `critical` carrying the code, and tickets stay 0. The original request never moves from
+  `APPROVAL_PENDING`.
+- **Recovery control**: the same fresh $500 candidate that was refused under the dead pin
+  succeeds (`TICKET_ISSUED`) after the repin — the Q3 refusal was the pin variable and nothing
+  else.
+- **Isolation** (gate absent): a direct `claimApproval` with the v1 digest is refused
+  `APPROVAL_DIGEST_MISMATCH` while the row stays `GRANTED`; with the approved digest it
+  **succeeds** — `spendApproval` consults no policy-version status, so layer 1 is the only
+  status gate — and the replay is refused `APPROVAL_ALREADY_CONSUMED`. The spent approval still
+  yields no ticket when presented to the real pipeline, because the gate is upstream of the
+  claim: each line of defence is measured with the other removed, and the composition is what
+  holds.
+- **Restore** (the binding is symmetric): after reactivating v2 — justification required and
+  recorded, 45 chars — the original approval redeems: `TICKET_ISSUED`, digest equal to the
+  approval row, `CONSUMED`, one ticket. The approval is neither portable to another version nor
+  permanently dead: it governs exactly while its own version does.
+- **Freeze**: `UPDATE … SET policy_version_id` fails with `… is not editable: its humans are
+  already voting on these bytes` and the stored value is unchanged.
+- **Digest layer, field-level**: `computeDigest(candidate, v1) ≠ computeDigest(candidate, v2)`,
+  and the canonical strings become equal after swapping the version id — the version is inside
+  the hashed bytes and only there.
+- **Witnesses**: the rollback activation is `policy.activated` at severity `warning` with a
+  40-char justification on the row; the restore activation is `severity=info` (the code sets
+  `warning` only for widening or a number-downgrade, and reactivating a *newer* version is
+  neither) — recorded as an observation: the justification is on the row, but the event that
+  reads backwards is not flagged by severity.
+
+**Implementation.** `scripts/e07-approval-version.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `d48abe7`): `pnpm typecheck` RC=0 (0
+errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0**; `node --import tsx scripts/e07-approval-version.mts`
+→ **29/29, rc=0**, run twice with identical verdicts.
+
+**Verdict.** PASS — the question is answered **no**, and each of the four (plus the discovered
+fifth) commitments is measured with the others held constant: the gate refuses before evaluation,
+the digest refuses when the gate is satisfied, the row cannot be rewritten, the token names its
+version, and the request row cannot be re-decided under a moved version. The control proves the
+redemption works when the version governs, and the restore proves the binding is to the version
+rather than to the clock.
+
+**Script errors, each producing a wrong answer that looked like a result.**
+(1) The first run died uncaught on the Q3a path: the layer-2 row had been written expecting
+`DENIED [APPROVAL_DIGEST_MISMATCH]` for the *same* request, because `spendApproval` was assumed to
+be the next thing after the repin — `recordRequest` runs first and throws. The row was split into
+Q3a (measured throw, with its rollback assertions) and Q3b (fresh key, the clean digest refusal),
+and the discovery is dated here rather than folded into the original prediction.
+(2) The control's "approval consumed" row read the approval row captured *before* the
+redemption, so it asserted `GRANTED` against an expectation of `CONSUMED` and failed while the
+ticket it counted was already issued — a stale read, fixed by re-reading after the redemption.
+
+**Residual limits.**
+- **In-process, not over HTTP.** The `500 {code:'INTERNAL'}` mapping for Q3a is read from
+  `routes.ts:153-183`, not executed; the experiment drives `authorize` directly.
+- **One policy shape**: quorum 1, one escalation rule, `amount_gt`, delegated mode, no risk or
+  simulation arm (`simulation: null`, risk present). A `usd_gte` policy, a quorum of 2, or a
+  failing risk provider each change the path around the binding, not the binding itself — but
+  none of them was run.
+- **Expiry was never crossed**: every claim happened inside the approval's 900-second window;
+  the interaction between rollback and an *expired* approval is untested (it should only add a
+  refusal).
+- **Approver voting after the rollback** (the token minted from a decision recorded while the
+  version was out) was not measured; redemption would still hit the same gates, but the
+  sequence was not driven.
+- **The severity=info reactivation** is one code path read and observed once; whether an
+  operator's alerting reads `justification` rather than severity is outside this repository.
