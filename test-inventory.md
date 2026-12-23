@@ -28,7 +28,7 @@ the commit hash and the command, never a literal count, and never a number carri
 
 | Bucket | Size | What it really is |
 |---|---|---|
-| (a) pure unit, no I/O | 488 cases / 34 files | **No unit test touches Postgres.** `config.test.ts`, `handler.test.ts`, `connection.test.ts` only call `readConfig`/`tlsVerdict` on strings. Zero `skip`/`todo`/`skipIf` anywhere in the repo. |
+| (a) pure unit, no I/O | 488 cases / 34 files | **No unit test touches Postgres.** `config.test.ts`, `handler.test.ts`, `connection.test.ts` only call `readConfig`/`tlsVerdict` on strings. Zero `skip`/`todo`/`skipIf` anywhere in the repo — **re-verified by E-10 2026-12-23**: 0 hits across 54 files on 8 skip/focus/disable patterns, plus `.only`, script flags and vitest config. |
 | (b) property/fuzz | 4 files, 26 `fc.assert` sites | `policy-engine/test/properties.test.ts` (14 tests, `numRuns:200`; `:129` `numRuns:25`), `risk-engine/test/scoring.test.ts` (6 asserts, 300), `tests/security/reservations.test.ts:129` (`asyncProperty`, **`numRuns:8`**). **No `seed:` anywhere → nothing is reproducible across runs.** |
 | (c) DB-backed security | 16 files / 265 | all call `connect()` (`database.ts:28`) which **throws** without Postgres (`:51`) — it never silently skips |
 | (d) real chain (anvil) | 1 file / 11 tests | `tests/security/simulation.test.ts` spawns anvil on 8561 and refuses if the port is taken (`:133`). `packages/simulation/test/simulation.test.ts` monkeypatches `globalThis.fetch` (`:191`, `:387`) — a **fake node**, despite using an anvil-shaped URL |

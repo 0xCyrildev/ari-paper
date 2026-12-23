@@ -472,6 +472,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e07-approval-version.mts  # E-07: 29/29 expectations, uses the database above
   node --import tsx scripts/e08-clock-verdicts.mts     # E-08: 25/25 expectations, uses the database above
   node --import tsx scripts/e09-unscoped-counts.mts    # E-09: 11/11 expectations, uses the database above
+  node --import tsx scripts/e10-skipped-tests.mts      # E-10: 9/9 expectations, spawns vitest four times
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -513,12 +514,14 @@ A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produ
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
 
-A third session, 2026-12-23, on the same branch at `144b841`→`3b2be6f`, produced E-06 (§9.11),
-E-07 (§9.12), E-08 (§9.13) and E-09 (§9.14), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
+A third session, 2026-12-23, on the same branch at `144b841`→`5aa5365`, produced E-06 (§9.11),
+E-07 (§9.12), E-08 (§9.13), E-09 (§9.14) and E-10 (§9.15), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
 the same database; E-06's harness spawns its own anvil on a free ephemeral port, so no run can
 reuse another's spent nonces, E-08 patches `Date.now` (restored in a `finally`) while the
-database's `now()` stays untouched, and E-09 measures the database's accumulated history
-(30,460 requests / 267,066 events at its start) rather than assuming a clean one.
+database's `now()` stays untouched, E-09 measures the database's accumulated history
+(30,460 requests / 267,066 events at its start) rather than assuming a clean one, and E-10
+spawns four single-file `vitest` runs from inside its script (two of them deliberate red
+runs, one holding port 8561).
 
 8.3 Attack families and their state
 
@@ -746,6 +749,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e07-approval-version.mts → 29/29 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e08-clock-verdicts.mts    → 25/25 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e09-unscoped-counts.mts   → 11/11 expectations, rc=0 [uses the database above]
+  node --import tsx scripts/e10-skipped-tests.mts     → 9/9 expectations, rc=0 [spawns vitest four times]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -1246,6 +1250,86 @@ while the file line-wraps it.
 
 
 --------------------------------------------------------------------------------
+9.15 E-10 — the twelve skipped tests: what they skip, and whether anything is silently
+          unproven
+--------------------------------------------------------------------------------
+
+The evidence-map's fifth open question: which of the 12 tests skipped in the 2026-11-01 run
+are skipped *always* rather than for a missing dependency, and does any of them carry a
+security assertion? The threat here is a *summary* — `database.ts` states the reason the
+suite refuses to skip: *"A skipped gate reads as a passed one in every summary that
+matters."* So the question is whether any assertion can end up unrun while the numbers look
+green.
+
+**The historical fact, located rather than recalled.** Two files on disk carry it: the
+session record (`14 failed / 245 passed / 12 skipped`, with the diagnosis *"reconciliation
+.test.ts (file-level) — booted the API without the five chain keys `017` made mandatory"*)
+and the original session transcript, whose raw bytes hold the per-file pairing —
+`FILE: tests/security/reconciliation.test.ts` / `RC=1` / `Test Files 1 failed (1)` /
+`Tests 12 skipped (12)`. **The 12 were the whole of one file**: its `beforeAll` called
+`readConfig` without the five chain keys `017` had made mandatory, `chainBindingFromEnv`
+threw *"the chain binding is unconfigured"*, the hook failed, and vitest reports a hook
+failure as skipped tests in a failed file.
+
+**Four kinds of evidence.** A *census*: 54 test files scanned for eight authored
+skip/focus/disable shapes (`.skip`, `.todo`, `.skipIf`, `.runIf`, `xit`/`xdescribe`/
+`fit`/`fdescribe`, `vi.skip`/`each.skip`, `.only`), the `package.json` test scripts for
+skip flags, `vitest.config.ts` for skip configuration, and every test file for early
+`return;` — each site classified by whether an assertion sits above it, because an early
+return that reaches its exit asserting nothing *is* a silent skip. A *documentary* half:
+both historical sources checked on disk. *Behavioural controls*: the same file today; the
+historical cause reproduced by inversion (a copy of the file with `EVM_ALLOWED_CHAIN_IDS`
+removed); a dead `DATABASE_URL`; port 8561 held. And an *assertion inventory*: the file's
+12 `it(` titles extracted verbatim and classified against a pre-registered keyword set.
+
+**Answers, both halves measured.** *Which are skipped always?* **None.** The file as it
+stands runs **rc=0, `12 passed (12)`**, no `skipped` in the summary; the census finds
+**0 authored skip constructs in 54 files** (`.only` included — nothing focuses, so nothing
+shrinks the run), no skip flags in any test script, no skip configuration in
+`vitest.config.ts`, and 0 unasserted early returns — the two sites that exist
+(`ticket.test.ts:235`, `cli.test.ts:464`) are post-assertion branch exits, each asserting
+immediately above its return. The 12 were skipped **for a missing dependency**, and the
+inversion proves it from the same cause: copy minus one chain key → **rc=1, `Tests 12
+skipped (12)`**, the unconfigured chain binding named in the output, the copy deleted in a
+`finally`. Same vitest, same file, same cause, same signature as the transcript. *Does any
+carry a security assertion?* **Yes** — all 12 live in `tests/security/`, and **7 of 12**
+titles match the pre-registered set: cross-tenant isolation *"on the table that has no row
+security"*, *"changes nothing except the one event it is asked to write"*, *"leaves the
+chain intact"*, a vocabulary refusal at the row, *"refuse an agent credential, because the
+pass is an operator act"*, *"answer a GET without writing"*, a threshold refusal. So the
+historical state did leave security assertions unrun — but *loudly*: the file was reported
+failed with rc=1, not green. The loss was bounded to whoever reads a skipped count without
+the file status beside it, and the run's shape (hook failure → skipped-in-failed-file) is
+now a measured fact rather than an assumption.
+
+**The two quiet paths, closed by measurement.** `global-setup.ts` is the only place the
+suite warns instead of failing (*"security migrations skipped"* when nothing answers); with
+a dead `DATABASE_URL` the run still ends **rc=1** naming *"Postgres is not usable"* — the
+quiet path exists so `test:unit` needs no container, and it cannot make a security file
+green. And `simulation.test.ts`'s foreign-node refusal fires on demand: with port 8561 held
+by the script's own server, **rc=1**, `Tests 11 skipped (11)`, *"anvil is already
+listening… will not run against a node it did not start"* — the exact accident its header
+documents (a stale anvil that answered every question with the wrong state while every
+assertion passed).
+
+**One script error, corrected to the property rather than relaxed.** The census row
+originally demanded **0 early `return;` sites outright** and failed on the two real ones.
+The property was never "no early returns" — it is "no early return that reaches its exit
+without asserting". Both sites were read, the row now classifies them asserted/unasserted
+with the evidence printed, and the expectation was corrected to the property.
+
+Limits: the title classification is a keyword heuristic (all 12 titles print in the row for
+hand re-classification; done here — 7 security-shaped, 5 accuracy/functional); the 20-line
+assertion window is a window, not control-flow analysis (both sites hand-read this run); two
+of the four controls run `vitest` on a single file from inside the script, so the
+full-suite 0-skipped claim comes from the session's gates — **572/572 and 276/276, both
+0 skipped**; and the transcript is machine-local history, so the documentary row fails
+loudly with the missing path if that file is ever cleaned, rather than passing quietly.
+`scripts/e10-skipped-tests.mts`, **9/9 expectations, rc=0, run twice with identical
+verdicts**; full row list in `experiments/RESULTS.md`.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -1354,7 +1438,14 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             11/11: census of 48 SQL count sites with 0
                                             UNKNOWN, scoped/unscoped differential on 30k rows
                                             of history, fresh tenant reads scoped 0 against
-                                            unscoped 30,461, RLS backstop 0 with no scope).
+                                            unscoped 30,461, RLS backstop 0 with no scope);
+                                            no test skipped always and no authored skip
+                                            construct anywhere, with the historical 12
+                                            reconstructed and re-reproduced from their own
+                                            cause (E-10, §9.15 — 9/9: census of 54 files,
+                                            control 12/12 green, inversion
+                                            `12 skipped (12)` from the missing chain key,
+                                            7 of the 12 titles security-shaped).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

@@ -22,7 +22,7 @@ changed between sessions).
 | E-07 | An approval is bound to the policy version that produced it | **DONE 2026-12-23 — 29/29, rc=0, run twice with identical verdicts** |
 | E-08 | Expiry/revocation judgements are made by the database | **DONE 2026-12-23 — 25/25, rc=0, run twice with identical verdicts** |
 | E-09 | Unscoped row counts no longer hide behind history | **DONE 2026-12-23 — 11/11, rc=0, run twice with identical verdicts; committed `3b2be6f`, pushed** |
-| E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | pending |
+| E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | **DONE 2026-12-23 — 9/9, rc=0, run twice with identical verdicts; committed `5aa5365`, pushed** |
 | E-11 | Audit chain detects a deleted contiguous run | **DONE 2026-11-01 — cases a/b/e PASS, case (b) the stated ceiling** |
 | E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | pending |
 
@@ -1231,3 +1231,133 @@ the fix, and the row now cites the wrap.
   claims, not the absolutes.
 - **The load-flake is a harness property**, not a product measurement; it is recorded in the
   gates note above and not folded into the verdict.
+
+## E-10 — the 12 skipped tests: what they skip, and whether anything is silently unproven
+
+**Property.** Open question 5: *which* of the 12 tests skipped in the 2026-11-01 run are
+skipped **always** rather than for a missing dependency, and does any of them carry a
+security assertion?
+
+**Threat and attacker capability.** No adversary: the threat is a *summary*. A skipped test
+reads as a passed test in every count that matters (the suite's own `database.ts` says so:
+"a skipped gate reads as a passed one in every summary that matters"). If a security
+assertion can end up skipped — particularly always-skipped, or skipped without the run going
+red — then the suite's green numbers overstate what was proven.
+
+**Method — four kinds of evidence, the historical fact located rather than recalled.**
+
+1. **Census (structural).** Every test file (`tests/`, every package/app `test/` directory,
+   54 files) scanned for the eight authored skip/focus/disable shapes (`.skip`, `.todo`,
+   `.skipIf`, `.runIf`, `xit`/`xdescribe`/`fit`/`fdescribe`, `vi.skip`/`each.skip`, `.only`);
+   the `package.json` test scripts scanned for skip flags; `vitest.config.ts` for
+   `skip`/`allowOnly`; and every test file scanned for early `return;` — each site
+   classified by whether an assertion (or an explicit throw) sits above it in the same
+   branch, because an early return that reaches its exit without asserting *is* a silent
+   skip.
+2. **Documentary.** The 12 are named from two files on disk: `~/ari.SESSION.2026-11-01.md`
+   (the run total and the fixture diagnosis) and the original session transcript
+   (`~/.qoder/projects/…/fda39e5b-….jsonl`, the per-file pairing as raw bytes).
+3. **Behavioural controls.** (a) The same file today — is any of the 12 skipped *always*?
+   (b) **Inversion**: a copy of the file with one chain key removed reproduces the
+   historical signature from the historical cause; (c) a dead `DATABASE_URL` — the one
+   quiet warn path must still end red; (d) port 8561 held — the foreign-node refusal must
+   fire.
+4. **Assertion inventory.** The file's 12 `it(` titles extracted verbatim from source and
+   classified against a pre-registered security-keyword set (tenant boundary, refusal,
+   integrity property).
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `5aa5365` (script committed with the
+gates), Node v24.18.0, PostgreSQL in the `ari-postgres` container on `127.0.0.1:5435`,
+port 8561 free before the run.
+
+**Procedure.** `scripts/e10-skipped-tests.mts`, expectations written down before running:
+census rows, shapes row, history row, titles row, then the four behavioural controls (two
+of which spawn `vitest` on a single file from inside the script; the inversion copy is
+written and deleted in a `finally`).
+
+**Expected.** 0 authored constructs; no skip flags/config; 0 *unasserted* early returns;
+the three conditional guards fail-loud; both historical sources name the 12 and the cause;
+exactly 12 titles with ≥6 security-shaped; control green (12 passed, 0 skipped); inversion
+red with `12 skipped (12)` and the cause named; dead-db red naming `Postgres is not usable`;
+port-held red naming `anvil is already listening`.
+
+**Actual.** **9/9, rc=0, run twice with identical verdicts.** Specifics:
+
+- **Census, authored skips: 0 hits in 54 files** across all eight patterns (including
+  `.only` — nothing focuses, so nothing shrinks the run). No skip flag in any test script;
+  `vitest.config.ts` configures no skip/allowOnly.
+- **Early returns: 2 sites, both post-assertion branch exits, 0 unasserted.**
+  `ticket.test.ts:235` — the seal-refusal branch asserts `reason` contains "lifetime" one
+  line above the return; `cli.test.ts:464` — the accept-branch asserts exit 0, report shape,
+  permits, escalates and name before returning past the refusal assertions. Neither path
+  reaches its exit asserting nothing.
+- **The three conditional guards are fail-loud by construction.** `connect()` throws
+  *"Postgres is not usable at … Run `pnpm db:up`"* with the comment that a skipped gate
+  reads as a passed one; `simulation.test.ts`'s `beforeAll` throws *"anvil is already
+  listening … will not run against a node it did not start"*; `global-setup.ts` warns
+  *"security migrations skipped"* only when nothing answers — bounded by the dead-db
+  control below.
+- **History (both sources on disk).** Session file: `14 failed / 245 passed / 12 skipped`
+  and the diagnosis *"reconciliation.test.ts (file-level) — booted the API without the five
+  chain keys `017` made mandatory"*. Transcript: the raw per-file pairing
+  `=== FILE: tests/security/reconciliation.test.ts === / RC=1 / Test Files 1 failed (1) /
+  Tests 12 skipped (12)`. **The 12 = the whole of `reconciliation.test.ts`.**
+- **Titles: 12 extracted, 7 security-shaped** (pre-registered keyword set): cross-tenant
+  isolation *"on the table that has no row security"*; *"changes nothing except the one
+  event it is asked to write"*; *"leaves the chain intact"*; vocabulary refusal at the row;
+  *"refuse an agent credential, because the pass is an operator act"*; *"answer a GET
+  without writing"*; threshold refusal. The other 5 are accuracy/functional properties of
+  the pass.
+- **CONTROL — none is skipped always.** The file as it stands: **rc=0, `Tests 12 passed
+  (12)`**, no `skipped` in the summary.
+- **INVERSION — the 2026-11-01 signature reproduced from the 2026-11-01 cause.** A copy of
+  the file with `EVM_ALLOWED_CHAIN_IDS` removed: `readConfig`'s `chainBindingFromEnv`
+  throws *"the chain binding is unconfigured"* inside `beforeAll` → **rc=1, `Tests 12
+  skipped (12)`**, cause named in the output, copy deleted (`file left behind=false`).
+  Same vitest, same file, same cause, same signature as the transcript.
+- **The quiet warn path cannot produce a green run.** Dead `DATABASE_URL` (port 9) against
+  `decisions.test.ts`: **rc=1**, `Tests 21 skipped (21)`, output names *"Postgres is not
+  usable"* — global-setup may warn, but the run is red with its reason.
+- **The foreign-node guard fires.** Port 8561 held by the script's own server against
+  `simulation.test.ts`: **rc=1**, `Tests 11 skipped (11)`, output contains *"anvil is
+  already listening"* — the suite refuses rather than asserting against a node it did not
+  start (the exact accident its header documents).
+
+**Implementation.** `scripts/e10-skipped-tests.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `5aa5365`): `pnpm typecheck`
+RC=0; `pnpm test:unit` **572/572, 32 files, rc=0, 0 skipped**; `pnpm test:security`
+**276/276, 16 files, rc=0, 0 skipped**.
+
+**Verdict.** Answer to open question 5, both halves. **Which are skipped always? None** —
+the same file runs 12/12 green today, and the census finds no authored skip construct
+anywhere in the suite. The 12 were skipped **for a missing dependency** (an incomplete
+fixture against a config `017` had just made strict), reproduced exactly by inversion.
+**Does any carry a security assertion? Yes** — all 12 live in `tests/security/`, and 7 of
+12 titles assert a tenant boundary, a refusal or an integrity property. So the historical
+state did leave security assertions unrun — but *loudly*: the file was reported failed with
+rc=1, not green. The residual risk is bounded to whoever reads a **skipped count** without
+the file status beside it, which is why the run's shape (hook failure → skipped-in-failed-
+file) is now itself a measured fact rather than an assumption.
+
+**Script errors, each producing a wrong answer that looked like a result.** One: the census
+row originally demanded **0 early `return;` sites outright** and failed on the two real
+ones. The property being tested was never "no early returns" — it is "no early return that
+reaches its exit without asserting". Both sites were read: each asserts immediately above
+its return (the evidence is printed in the row), and the row now classifies sites as
+asserted/unasserted instead of counting them. The expectation was corrected to the property,
+not relaxed away from it.
+
+**Residual limits.**
+- **The keyword classification of titles is a heuristic** over the pre-registered set; all
+  12 titles are printed in the row so a reader can re-classify by hand (done here: 7
+  security-shaped, 5 accuracy/functional).
+- **The 20-line assertion window** for early returns is a window, not full control-flow
+  analysis; both sites were hand-read this run, and the census's job is to catch the next
+  one (a site with no assertion above it in the window fails the row and forces a look).
+- **Two of the four controls run `vitest` from inside the script** (single file each), so
+  they measure that file's behaviour, not the full suite's; the full-suite 0-skipped claim
+  comes from the gates above, run in the same session.
+- **The transcript is machine-local history** (`~/.qoder/…`); if that file is ever cleaned,
+  the history row fails loudly with the missing path rather than passing quietly — the
+  documentary half would then need re-sourcing from wherever the record moved.
