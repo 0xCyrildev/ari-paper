@@ -471,6 +471,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e06-rlp-oracle.mts        # E-06: 239 rows, spawns its own anvil on a free port
   node --import tsx scripts/e07-approval-version.mts  # E-07: 29/29 expectations, uses the database above
   node --import tsx scripts/e08-clock-verdicts.mts     # E-08: 25/25 expectations, uses the database above
+  node --import tsx scripts/e09-unscoped-counts.mts    # E-09: 11/11 expectations, uses the database above
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -512,11 +513,12 @@ A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produ
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
 
-A third session, 2026-12-23, on the same branch at `144b841`→`159d296`, produced E-06 (§9.11),
-E-07 (§9.12) and E-08 (§9.13), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
+A third session, 2026-12-23, on the same branch at `144b841`→`3b2be6f`, produced E-06 (§9.11),
+E-07 (§9.12), E-08 (§9.13) and E-09 (§9.14), run with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0 against
 the same database; E-06's harness spawns its own anvil on a free ephemeral port, so no run can
-reuse another's spent nonces, and E-08 patches `Date.now` (restored in a `finally`) while the
-database's `now()` stays untouched.
+reuse another's spent nonces, E-08 patches `Date.now` (restored in a `finally`) while the
+database's `now()` stays untouched, and E-09 measures the database's accumulated history
+(30,460 requests / 267,066 events at its start) rather than assuming a clean one.
 
 8.3 Attack families and their state
 
@@ -743,6 +745,7 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
                                 [cast 1.8.1 + its own anvil on a free port]
   node --import tsx scripts/e07-approval-version.mts → 29/29 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e08-clock-verdicts.mts    → 25/25 expectations, rc=0 [uses the database above]
+  node --import tsx scripts/e09-unscoped-counts.mts   → 11/11 expectations, rc=0 [uses the database above]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -752,6 +755,10 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   # load caveat: two intermediate full runs hit 30 s timeouts in audit.test.ts (the hashtext
   # collision pair) and identity.test.ts (the catalogue walk) while the box ran at load ~25;
   # each passed when re-run alone (21/21, 23/23). Quoted counts are from the green full run.
+  # Recurred 2026-12-23 during E-09's gates: audit.test.ts timed out twice in full runs
+  # (suite 118 s / 96 s vs 67.6 s green), passed alone (21/21, 17.7 s) in the same window,
+  # green on the third run with the same rows present — same phenomenon, same treatment
+  # (§9.14).
 
 9.7 Experiments attempted, not concluded, or deliberately not run
 
@@ -1159,6 +1166,86 @@ reads "expired while pending" — observed wording, not analysed for operator im
 
 
 --------------------------------------------------------------------------------
+9.14 E-09 — unscoped row counts no longer hide behind history
+--------------------------------------------------------------------------------
+
+The evidence-map's fourth open question, verbatim: are there unscoped row counts left in the
+suite that would pass on history? The threat needs no adversary. The security suite shares one
+database and never truncates it between runs (§7.4) — so a `count(*)` over a shared table
+measures every earlier run and every other test file, and two assertion shapes break: "greater
+than zero" passes for a tenant that did nothing, and an exact count fails because someone
+else's rows moved the number. C10 is the historical instance of this (an unscoped count in a
+cross-suite assertion, fixed 2026-10-24 by scoping every count by `org_id`); this run both
+re-checks the fix against current source and reproduces the failure mode on demand.
+
+**Method, two halves.** A *census*: every `count(` in `tests/` and in the shipped source
+(`packages/`, `apps/`) is found mechanically, the SQL extracted from the literal that contains
+it — accepted only when it opens on `SELECT`/`WITH`, which separates a real query from a
+comment quoting one — and classified SCOPED (a tenant/agent/wallet/request id in the
+statement), SPLICE (a table name spliced in: the row-security test shape, where the unscoped
+read *is* the assertion), PREMISE (a count over generated ids), or UNKNOWN — an unscoped count
+of tenant data with nothing guarding it, the failure this run exists to find. A second scan
+looks for loose-direction assertions (`toBeGreaterThan*`) within twelve lines after a count
+site. And a *behavioural differential* on the owner pool — the connection the suite's counts
+actually run on, which row security does not bind: two tenants each leave one over-cap denial
+(the suite's own path: a denial writes the request row, the decision and its audit events),
+history then grows for one of them between two reads, and a third tenant is created and does
+nothing. The suite's own helper queries are read on both sides of the growth, extracted
+verbatim from the test files rather than copied, and the row-security backstop gets its
+control: the same unscoped statement through the `ari_app` role, with and without a scope.
+
+**Census: 48 SQL sites, zero UNKNOWN.** Tests: 26 sites — 23 SCOPED, 2 SPLICE
+(`api.test.ts:774`'s literal-list loop, whose unscoped read asserts *0*, and
+`schema.test.ts:248`'s paired 0/1/0 assertions that keep its unscoped half non-vacuous), 1
+PREMISE (the 32-bit hash-collision CTE over `generate_series`). Source: 22 sites, all SCOPED
+(the risk-engine baseline CTE, the six reconciliation findings, credential remaining-counts,
+`authorize`'s rate window, the dashboard read, the approvals tally). The five dated guard
+comments that document C10's fix are all still in place, matched by content. The
+loose-direction scan finds exactly its two known hits — a JS statement counter and an
+org-scoped audit tally — and classifies both; nothing is unclassified.
+
+**Behaviourally, the historical failure mode reproduces on 30,460 rows of real history.** The
+database already held 30,460 `transaction_requests` and 267,066 `audit_events` from earlier
+runs — measured, not assumed, and the experiment's own premise. Seed: both tenants DENIED on
+the over-cap path, scoped counts exact at 1 each. Then B's second denial between two reads:
+**scoped A 1→1 (Δ0), scoped B 1→2 (Δ+1), unscoped 30,460→30,461 (Δ+1)** — the scoped count
+did not move while history grew and the unscoped count did, the two behaviours C10's fix
+exists to choose between, observed on the same table in the same seconds. The audit trail
+twin: scoped A Δ0, unscoped Δ+6. Then a fresh tenant that did nothing: **scoped = 0,
+unscoped = 30,461** — an unscoped `toBeGreaterThan(0)` passes for this tenant on the other
+two tenants' work; the scoped count correctly refuses to. The suite's verbatim helper texts
+(`requestCount` from `api.test.ts`, the five-table `counts()` from `reconciliation.test.ts`,
+both extraction-checked) held every value Δ0 across the same window while the unscoped read on
+the same table moved +1. The `ari_app` backstop: the same unscoped statement with A's scope
+set returns exactly A's owner-scoped count (B's rows invisible), and **0 with no scope** —
+history cannot satisfy the unscoped shape through row security either, which is why
+`api.test.ts`'s unscoped read asserts 0.
+
+**Two dated observations, neither a defect.** `sql-hygiene`'s `TARGETS` is packages + apps
+only — tests/ is not scanned — while `api.test.ts`'s splice-site comment cites the test as
+keeping the rule true "repo-wide": a citation gap in the safe direction, both test splices
+being local literal lists guarded by their own comments. And the run's first two gate
+attempts failed on the same 30 s timeout in `audit.test.ts`'s concurrent-collision test; the
+controls (the file passes alone in the same window, the script's rows present in the green
+re-run, no lingering connections, suite duration tracking system load 67.6 s green / 118 s,
+96 s red / 75.6 s green) rule out everything but a load-sensitive test-infra flake —
+recorded, not fixed, and touching no measurement here.
+
+**The answer to open question 4 is no.** Zero unscoped counts of tenant data survive anywhere
+in the suite or the source; the three unscoped sites are deliberate and self-guarding; and the
+historical failure mode itself was reproduced on the connection the suite's counts run on,
+with the scoped/unscoped differential and the RLS backstop both measured. Script errors, full
+row list and residual limits (the census covers `count(` only — `sum(`, `toHaveLength` and
+assertions further than twelve lines from their count are not seen; classification is
+heuristic, though every one of the 48 sites was read by hand this run) in
+`experiments/RESULTS.md`. `scripts/e09-unscoped-counts.mts`, **11/11 expectations, rc=0, run
+twice with identical verdicts**; three expectation errors, each a wrong answer that looked
+like a result — two pinned *absolute* unscoped counts on a database that is never truncated
+(the experiment's own premise), and one guard-comment phrase written as a contiguous substring
+while the file line-wraps it.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -1260,7 +1347,14 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             against it (E-08, §9.13 — 25/25, both directions,
                                             agent and user, unit and pipeline; the approval
                                             TTL's residual process-stamped write dated as a
-                                            qualification).
+                                            qualification);
+                                            every row count the suite asserts on scoped to
+                                            its own tenant, with the historical unscoped
+                                            failure mode reproduced on demand (E-09, §9.14 —
+                                            11/11: census of 48 SQL count sites with 0
+                                            UNKNOWN, scoped/unscoped differential on 30k rows
+                                            of history, fresh tenant reads scoped 0 against
+                                            unscoped 30,461, RLS backstop 0 with no scope).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

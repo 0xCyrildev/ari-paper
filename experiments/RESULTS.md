@@ -21,7 +21,7 @@ changed between sessions).
 | E-06 | RLP long-form boundaries against an independent oracle | **DONE 2026-12-23 — 239/239, rc=0, 3 recorded divergences (all Ari-stricter)** |
 | E-07 | An approval is bound to the policy version that produced it | **DONE 2026-12-23 — 29/29, rc=0, run twice with identical verdicts** |
 | E-08 | Expiry/revocation judgements are made by the database | **DONE 2026-12-23 — 25/25, rc=0, run twice with identical verdicts** |
-| E-09 | Unscoped row counts no longer hide behind history | pending |
+| E-09 | Unscoped row counts no longer hide behind history | **DONE 2026-12-23 — 11/11, rc=0, run twice with identical verdicts; committed `3b2be6f`, pushed** |
 | E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | pending |
 | E-11 | Audit chain detects a deleted contiguous run | **DONE 2026-11-01 — cases a/b/e PASS, case (b) the stated ceiling** |
 | E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | pending |
@@ -1078,3 +1078,156 @@ dedicated `revokeViews` with reversed polarity, computed while the patch is acti
   the re-seal path under skew.
 - **`spendApproval`'s refusal detail** for an expired `GRANTED` row reads *"expired while
   pending"* — observed text, recorded as wording, not analysed for operator impact.
+
+## E-09 — unscoped row counts no longer hide behind history
+
+**Property.** Every row count the suite asserts on is scoped to its own tenant, to an
+explicit reference, or to a deliberate self-guarding shape — so no count-shaped assertion can
+pass on history it does not own. C10 (historical: an unscoped `count(*)` in a cross-suite
+assertion, fixed 2026-10-24) is re-checked against current source *and* reproduced
+behaviourally. This answers open question 4.
+
+**Threat and attacker capability.** The "attacker" here is history itself: this database is
+never truncated between runs (the suite's own comment says so), so a count over a shared table
+measures every earlier run and every other file. Two failure shapes: an assertion like
+"greater than zero" passes for a tenant that did nothing (the C10 shape), and an exact-count
+assertion fails because someone else's rows moved the number. Neither needs an adversary —
+the suite produces them itself.
+
+**Method — two halves.**
+
+1. **Census (structural).** Every `count(` in `tests/` and in the shipped source
+   (`packages/`, `apps/`) is found mechanically (case-insensitive, identifier lookbehind so
+   `requestCount(` is not a site), the SQL extracted from the literal that contains it —
+   accepted only when it opens on `SELECT`/`WITH`, which separates a real query from a
+   comment that quotes one — and classified: **SCOPED** (a tenant/agent/wallet/request/
+   reference id in the statement), **SPLICE** (a table name spliced in — the row-security
+   test shape, where the unscoped read *is* the assertion), **PREMISE** (a count over
+   generated ids, not tenant rows), or **UNKNOWN** (an unscoped count of tenant data with
+   nothing guarding it — the failure this run exists to find). A second scan looks for
+   loose-direction assertions (`toBeGreaterThan*`, `toBeLessThan*`) within twelve lines after
+   a count site: "more than zero" is the shape that passes on history even when scoped. The
+   five dated guard comments that document C10's fix are matched by content, and
+   `sql-hygiene`'s actual scope is checked against the comment that cites it.
+2. **Behavioural.** On the **owner pool** — the connection the suite's counts actually run
+   on, which row security does not bind — two tenants each leave one over-cap denial (the
+   suite's own path: a denial writes the request row, the decision and its audit events);
+   history then grows for one of them between two reads; a third tenant is created and does
+   nothing. The suite's own helper queries are read on both sides of the growth, **extracted
+   verbatim from the test files rather than copied**, and the row-security backstop gets its
+   control: the same unscoped statement through the `ari_app` role, with and without a tenant
+   scope.
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `3b2be6f` (gates ran in the same session,
+script committed with them), Node v24.18.0, PostgreSQL in the `ari-postgres` container on
+`127.0.0.1:5435`. The database is the long-lived one: **30,460 `transaction_requests` and
+267,066 `audit_events` already present** — the history the experiment is about, measured not
+assumed.
+
+**Procedure.** `scripts/e09-unscoped-counts.mts`, expectations written down before running:
+census rows (tests, source, guard comments, loose-direction scan, sql-hygiene scope), then
+seed control, the requests differential, the audit-events differential, the fresh-tenant C10
+reproduction, the verbatim-helper row, the RLS backstop.
+
+**Expected.** Census: 0 UNKNOWN everywhere; exactly 2 SPLICE and 1 PREMISE in tests, none in
+source; all five guard comments present; exactly two loose-direction hits, both classified;
+`sql-hygiene` scans packages+apps while the citing comment says "repo-wide". Behaviourally:
+scoped counts exact and immune to growth (Δ0), unscoped counts tracking it (Δ+1), a fresh
+tenant reading 0 scoped against thousands unscoped, the verbatim helpers stable, RLS
+returning only the scoped tenant's rows and 0 with no scope.
+
+**Actual.** **11/11, rc=0, run twice with identical verdicts.** Specifics:
+
+- **Census, tests.** 26 SQL sites: **23 SCOPED, 2 SPLICE** (`api.test.ts:774` — the
+  literal-list loop whose unscoped read asserts *0*; `schema.test.ts:248` — the paired
+  0/1/0 assertions that keep its unscoped half non-vacuous), **1 PREMISE**
+  (`audit.test.ts:477` — the `generate_series` hash-collision CTE), **0 UNKNOWN, 0 OTHER**,
+  2 comment mentions skipped, 0 non-SQL.
+- **Census, source.** 22 SQL sites, **all SCOPED** (risk-engine's baseline CTE, the six
+  reconciliation findings, credential remaining-counts, `authorize`'s rate window, `reads.ts`
+  dashboard, the approvals tally); 0 splice/premise/unknown; 1 comment skip; the 3 non-SQL
+  `count(` are the CLI flags helper (all flags-shaped).
+- **Guard comments.** All five present: *"Scoped on purpose"* and *"counts every earlier
+  run"* (api.test.ts), *"assertion about other people's traffic"* (pipeline.test.ts —
+  line-wrapped in the file), *"an unscoped read would return zero rows"* (reservations),
+  *"or count nothing"* (audit). C10's fix is still documented where it was applied.
+- **Loose-direction scan.** Exactly 2 hits in the windows: `pipeline.test.ts:780`
+  (`preview.statements` — a JS statement counter, not a row count) and `:812`
+  (`byType.get(...)` — an org-scoped audit tally). **0 unclassified.**
+- **`sql-hygiene` scope, dated observation.** `TARGETS = [...sourcesUnder('packages'),
+  ...sourcesUnder('apps')]` — tests/ is **not** scanned — while `api.test.ts`'s splice-site
+  comment cites the test as keeping the rule true *"repo-wide"*. Citation gap, safe
+  direction: both test splices are local literal lists guarded by their own comments, and
+  nothing outside either file reaches the `table` variable. Recorded, not a defect.
+- **Seed control.** Both tenants DENIED (the suite's `usd(6_000n)` over-cap path); scoped
+  A=1, B=1 exact; **owner-unscoped = 30,460** (30,458 of it prior-run history); each tenant
+  wrote 14 audit events (≥2 expected); unscoped events = 267,066.
+- **DISCRIMINATING — requests differential.** B's second denial between two reads: scoped A
+  **1→1 (Δ0)**, scoped B **1→2 (Δ+1)**, unscoped **30,460→30,461 (Δ+1)**. The scoped count
+  did not move while history grew; the unscoped count did — the two behaviours C10's fix
+  exists to choose between, observed on the same table in the same seconds.
+- **Audit-events differential.** Scoped A **14→14 (Δ0)**, unscoped **267,066→267,072
+  (Δ+6)** — B's denial wrote its events and only its events were visible unscoped.
+- **DISCRIMINATING — C10's failure mode, reproduced.** A fresh tenant that did nothing:
+  **scoped = 0, unscoped = 30,461**. An unscoped `expect(count).toBeGreaterThan(0)` passes
+  for this tenant on the other two tenants' work; the scoped count correctly refuses to.
+- **The suite's verbatim helper queries.** `requestCount` (api.test.ts) text and the
+  five-table `counts()` (reconciliation.test.ts) text, extracted from the files (both
+  extraction checks asserted): requestCount A **1→1**; counts() **every table Δ0**
+  (`transaction_requests 1→1, reservations 0→0, approval_requests 0→0,
+  authorization_decisions 0→0, audit_events 14→14`) while the unscoped read on the same
+  table moved +1 in the same window.
+- **Row-security backstop.** The same unscoped `count(*)` on `audit_events` through
+  `ari_app`: with A's scope set → **14 = exactly A's owner-scoped count** (B's 267k+
+  invisible), owner-unscoped 267,073; with **no scope → 0**. History cannot satisfy the
+  unscoped shape through RLS either — which is why `api.test.ts`'s unscoped read asserts 0.
+
+**Implementation.** `scripts/e09-unscoped-counts.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `3b2be6f`): `pnpm typecheck` RC=0
+(0 errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0** — with an honest note. The first two security
+attempts failed, both on the *same* test: a **30 s timeout** in `audit.test.ts`'s
+"appends concurrently for a colliding pair" (the suite's heaviest concurrency test).
+Controls run before accepting the green re-run: the file passes **alone (21/21, 17.74 s)
+during the red window**; E-09's rows were present in the green run (so the rows are ruled
+out — same rows, different outcome); no lingering connections or locks were left (checked
+`pg_stat_activity` and process list); the test's queries are org-scoped to *generated* ids
+and index-backed (`audit_events (org_id, seq)`); suite duration tracks system load —
+**67.6 s green / 118 s, 96 s red / 75.6 s green** — on an 8-core box with desktop load
+averaging ~4. Verdict: load-sensitive test-infra flake, **recorded not fixed**; candidate if
+it recurs: raise that test's timeout or reduce its 60-round shape. It is a property of the
+harness, not of the code under test, and it does not touch any E-09 measurement.
+
+**Verdict.** PASS — the answer to open question 4 is **no**: zero unscoped counts of tenant
+data survive anywhere in the suite or the source; the three unscoped sites are deliberate and
+self-guarding (two row-security test-under-test reads whose paired scoped assertions keep
+them non-vacuous, one count over generated ids); and the historical failure mode itself was
+reproduced on the connection the suite's counts run on, against 30k rows of real history,
+with the scoped/unscoped differential and the RLS backstop both measured.
+
+**Script errors, each producing a wrong answer that looked like a result.**
+(1) and (2): two expectations pinned *absolute* unscoped counts (`unscoped=2` at seed,
+`=3` after growth) — wrong on a database that is never truncated, which is the experiment's
+own premise; the actual was 30,460 and the discriminating quantity is the **delta**, which
+the code measured correctly all along. The expectations were wrong, not the query.
+(3) a guard-comment phrase written as one contiguous substring while the file line-wraps it
+(`"...it is an" / "// assertion about other people's traffic."`) — matched by content after
+the fix, and the row now cites the wrap.
+
+**Residual limits.**
+- **`count(` only.** `sum(`, `max(`, array-length and `toHaveLength` assertions are not
+  scanned; the loose-direction scan is bounded to twelve lines after a count site, so a
+  loose assertion further away (or before) its count is not seen.
+- **`scripts/` is out of census scope** — the experiment scripts themselves contain counts
+  (E-08's own cross-check is agent-scoped); they are not part of the shipped suite.
+- **Classification is heuristic** (regex scope markers over the extracted literal). A
+  genuinely unscoped count written in an unusual construct would surface as OTHER — which
+  fails the row and forces a look — but a marker appearing in an odd position could in
+  principle misclassify one as SCOPED. Every one of the 48 SQL sites was read by hand this
+  run; the census's job is to catch the *next* one.
+- **One database, one history.** The behavioural numbers (30,460 / 267,066 / 14) are this
+  long-lived box's, not a fresh install's; the *deltas* and the 0-vs-thousands shape are the
+  claims, not the absolutes.
+- **The load-flake is a harness property**, not a product measurement; it is recorded in the
+  gates note above and not folded into the verdict.
