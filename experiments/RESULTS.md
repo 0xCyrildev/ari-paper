@@ -18,7 +18,7 @@ changed between sessions).
 | E-03 | A limit cannot be double-settled by two concurrent requests — and the reservation/settlement races hold at the privilege the service actually holds (`ari_app`), not only as table owner (answers test-inventory vii's wrong-privilege gap) | **DONE 2026-12-22 — 10/10, rc=0, both lines of defence measured** |
 | E-04 | A re-encoded payload does not inherit the sealed digest | **DONE 2026-12-22 — Part B enforced; 21/21 across three vectors, rc=0** |
 | E-05 | Calldata encoder refuses the top of the range, not just negatives | **DONE 2026-12-22 — 9/9, rc=0, boundary re-derived against `cast` and `anvil`** |
-| E-06 | RLP long-form boundaries against an independent oracle | pending |
+| E-06 | RLP long-form boundaries against an independent oracle | **DONE 2026-12-23 — 239/239, rc=0, 3 recorded divergences (all Ari-stricter)** |
 | E-07 | An approval is bound to the policy version that produced it | pending |
 | E-08 | Expiry/revocation judgements are made by the database | pending |
 | E-09 | Unscoped row counts no longer hide behind history | pending |
@@ -613,4 +613,130 @@ recorded as observations with their classification and its basis.
   simulation → authorize → sign) to watch where it stops.
 - **`contract_call.value` at the signing path is refused for *any* nonzero value**, so the
   top-of-range question there is moot by construction — but that also means no measurement here
-  covers a value-carrying EVM envelope's RLP encoding (E-06's territory, still pending).
+  covers a value-carrying EVM envelope's RLP encoding. **Superseded 2026-12-23:** E-06 below
+  covers exactly that, across the long-form boundaries.
+
+## E-06 — RLP long-form boundaries against an independent oracle (foundry/alloy)
+
+**Property.** C12 recorded the historical defect: the off-by-one in RLP's long-form header
+(`0x80+56+n`/`0xc0+56+n`, producing `b9`/`f9` where `b8`/`f8` is correct) lived in the *independent
+oracle*, not in Ari's encoder — `construct.test.ts` was green the whole time, because the oracle's
+own control only exercised the short-form branch (`~/ari.SESSION.2026-10-25.md:558`). The property
+under test is therefore two-sided: **Ari's encoder produces byte-for-byte what an independently
+written encoder produces at every RLP branch — short, long1 and long2, strings and quantities and
+lists — and Ari's reader refuses what the independent readers refuse, in particular every
+non-canonical long-form placement.** A control exists for each direction: the historical buggy
+formula is re-run deliberately and must fail, and a one-field change must break signer recovery.
+
+**Threat and attacker capability.** Anyone who can influence the bytes a transaction is signed over
+— a caller supplying calldata, an amount, a nonce — and any consumer of the resulting envelope
+(alloy's decoder, an EVM node). A header off-by-one at the long-form boundary changes which bytes
+the digest covers: either the writer emits bytes no standard reader accepts (the transaction is
+dead on arrival), or the writer and a reader disagree about where an item ends (two implementations
+reading one envelope as two different transactions). The historical bug was caught by luck of a
+short-only control; the attacker's version of that luck is a payload that never leaves short form
+in anyone's tests.
+
+**Initial state.** `~/Ari` @ `feat/chain-binding` `144b841`→`9455699`, Node v24.18.0, foundry
+`cast`/`anvil` 1.8.1, a per-run anvil on a free ephemeral port (a leaked instance from an earlier
+run once reused spent nonces — see script errors below). No database.
+
+**Procedure.** `scripts/e06-rlp-oracle.mts`, four sections run in order:
+1. **Writer (129 rows).** A harness encoder written from the spec (`offset+55+lenOfLen`, minimal
+   quantities, canonical single-byte ≤0x7f) — *not* imported from Ari — encodes 21 configs
+   (short/long list, 1- and 2-byte lengths, quantity boundaries, legacy, ABI calldata to 32 kB,
+   create code to the argv cap) and must equal `cast mktx`'s envelope **byte-for-byte**; the
+   harness's unsigned payload must equal `constructEip1559Payload`'s bytes; alloy must recover our
+   address from a `cast wallet sign --no-hash` signature over those bytes (yParity 0/1 in byte 65;
+   alloy JSON `r`/`s` are minimal-length, padded to 64 before use). A final union row asserts
+   **all 11 required RLP branches** (`str:single/short/long1/long2`, `qty:zero/single/multi/high`,
+   `list:short/long1/long2`) were exercised — the run fails if any is missing.
+2. **Inversions (36 rows).** The 2026-10-25 header formula is re-run deliberately on every config:
+   `E==B` must fail every time (the control discriminates the historical bug), and a one-field
+   change must flip the recovered signer on every config.
+3. **Reader (68 rows).** 32 mutations with expectations written down *before* running — truncate,
+   trailing bytes, non-canonical zeros, long-form-for-short at string/quantity/list level, type
+   byte flips, empty buffer, oversized fields — each judged twice where alloy accepts signed input:
+   Ari's verdict (`decodeEnvelope`/`decodeSigningPayload`) and alloy's (`cast decode-transaction`),
+   plus two field-agreement rows (Ari's decoded fields == alloy's).
+4. **Node (6 rows).** Constructed EIP-1559, legacy and second-signer envelopes must mine with
+   status `0x1`; a zero-padded header must be refused *at decode* (`-32602 Failed to decode`); a
+   trailing-byte envelope's fate is observed, not assumed; the `list:long2` envelope (65 533-byte
+   CALL) is sent because `cast decode-transaction` cannot be argv-fed that far.
+
+**Expected.** Every writer equality byte-identical; every inversion failing as predicted; every
+reader verdict matching the pre-written expectation on both readers; three envelopes mined, one
+node refusal at decode; all 11 branches covered; 0 failures.
+
+**Actual.** **239 rows, 0 failures, 3 recorded divergences — rc=0.** All 21 harness==cast envelopes
+byte-identical; 10/10 runnable harness==Ari payload equalities (9 writer configs N/A: Ari has no
+contract-creation writer — `EvmSigningRequest.to` is a required string — and 2 legacy N/A: Ari
+constructs EIP-1559 only); 20/20 runnable signer-recovery rows recovered the same address (1 tool
+limit, below); all 18 inversions failed exactly as predicted (`E==B` false every time, signer
+changed every time); all 33 Ari and all 30 runnable cast reader verdicts matched the pre-written
+expectations (3 payload-level mutations recorded as not run — A0, alloy refuses unsigned input);
+both field-agreement rows passed; all 11 branches in the union row; node: three envelopes mined
+`0x1`, zero-padded refused at decode, `list:long2` accepted and mined `0x1`.
+
+**The three divergences, all in Ari's stricter direction.** (1–2) `m2`/`m3`: one and three trailing
+bytes after a valid envelope — **cast accepts them and recovers the same signer; Ari refuses**
+(`MALFORMED_BYTES`). (3) The node section: the same trailing-byte envelope was *predicted* refused
+(decoding from Ari's refusal) and was instead **accepted into anvil's pool and mined, status
+`0x1`** — the prediction is refuted in-row, dated 2026-12-23, not restated. Direction: Ari refuses
+bytes that both alloy and anvil will happily read. For digest binding this is the safe direction —
+Ari never signs bytes it would refuse to read — but it means Ari is *stricter than the network* at
+this boundary, and that is now a measured fact, not an assumption.
+
+**Implementation.** `scripts/e06-rlp-oracle.mts`.
+
+**Gates, same session, quoted with the command** (`~/Ari`, `9455699`):
+`pnpm typecheck` RC=0 (0 errors, script included); `pnpm test:unit` **572/572, 32 files, rc=0**;
+`pnpm test:security` **276/276, 16 files, rc=0**; `node --import tsx scripts/e06-rlp-oracle.mts`
+→ **239 rows, 0 failures, 3 recorded divergences, rc=0**, run twice for determinism, no leaked
+anvil left listening.
+
+**Verdict.** PASS — the writer reproduces the oracle's bytes at every branch and the reader
+disagrees with neither independent reader on any of the 32 pre-committed mutations; the historical
+C12 bug is re-proven discriminable by the control that originally missed it; and the one prediction
+the run refuted (trailing bytes at the node) is recorded as a dated divergence in Ari's stricter
+direction.
+
+**Script errors, each producing a wrong answer that looked like a result.**
+(1) The first full run failed on `w5`/`w17` expecting `b737abab` — but 55-byte data is *short form*
+(`b7` = 0x80+55), so the envelope contains `b7abab…`: the expectation was wrong, not the encoder.
+(2) `mktxArgs` never pushed `--legacy`, so cast built an EIP-1559 envelope where the harness
+assembled legacy-6 — two different transactions compared as if one, and the signer-recovery row
+failed for an unrelated reason. (3) The `m0` control (unmutated baseline, nonce 0) carried a
+`nonce1` expectation copied from the nonce-1 config, so the control itself failed. (4) The node
+receipt was fetched once, immediately: the third tx read `pending`, and the trailing-byte row passed
+for the wrong reason (`pending !== 0x1` — a *failure* status reading as "not mined" satisfied
+`!ok`). Receipts are now polled, and a refusal only counts if the node says it could not *decode*.
+(5) `process.exit` skipped the `.finally` that killed anvil: the second run found the first run's
+anvil still listening, with spent nonces turning every node probe into `nonce too low` — fixed by
+binding each run to a free ephemeral port. (6) The legacy signing preimage was hashed as the bare
+six-field list instead of `[...fields, chainId, 0, 0]`, so EIP-155 verification could never have
+matched. (7) The `list:long2` node probe used CREATE: anvil refuses initcode above 49 152 bytes
+(EIP-3860) *before* decoding teaches anything — a CALL carries the same 65 533-byte data with no
+initcode limit. (8) The branch-coverage bookkeeping cleared its set *after* `coreItemsFor` had
+already encoded the fields, so each config recorded only signature/list branches; the union
+assertion added at the end of `main()` failed the run on `str:long1`, `str:long2` and `qty:high`
+immediately — which is the argument for coverage being a row the run fails on rather than output a
+reader reconstructs from truncation.
+
+**Residual limits.**
+- **One RLP lineage, honestly.** `cast`, `anvil` and alloy's decoder are one implementation family
+  (foundry/alloy); there is no second external RLP library on this box. The harness encoder is
+  independent *code* (written from the spec, byte-equal to the oracle), and the node is an
+  independent *implementation* of the reader — but "independent oracle" here means independent of
+  Ari, not independent of alloy.
+- **`cast decode-transaction` takes one argv argument; this kernel caps it at ~131 071 chars.**
+  The 65 533-byte create envelope (131 262 hex chars) cannot be fed to it — `@file` is not
+  supported ("invalid character '@'"). That config's writer rows still run (mktx's stdout is not
+  argv) and its *reader* question is answered by the node instead; the signer-recovery row for it
+  is recorded as a tool limit, not passed over.
+- **Payload-level mutations are Ari-only (A0).** alloy refuses unsigned payloads, so the long-form
+  reader cases at payload level have one reader; envelope-level mutations run on both.
+- **32 mutations, not a differential fuzz.** Expectations were written down before running, but the
+  mutation set is chosen, not exhaustive; trailing-byte acceptance at the node is one observed
+  behaviour of anvil 1.8.1, not a claim about every client.
+- **anvil, not a mainnet node** (same reason as E-05: public-gateway measurements [2026-09-29]).

@@ -468,6 +468,7 @@ explaining why it is not needed where both sides computed the value themselves �
   node --import tsx scripts/e02-signer-clock.mts  # E-02: 6/6 expectations, uses the database above
   node --import tsx scripts/e03-double-settle.mts  # E-03: 10/10 expectations, uses the database above
   node --import tsx scripts/e05-encoder-boundary.mts  # E-05: 9/9 expectations, spawns its own anvil
+  node --import tsx scripts/e06-rlp-oracle.mts        # E-06: 239 rows, spawns its own anvil on a free port
 
 Security suites share one database and apply all migrations once before workers start; the database is
 never truncated between runs, which is why every counting assertion must be tenant-scoped (§10 reports an
@@ -508,6 +509,10 @@ in §9; `main` at `a81111f` measured as the control. One working session, 2026-1
 A second session, 2026-12-22, on the same branch at `d5f61f4`→`9e715b3`, produced Part B, E-04, E-02,
 E-03 and E-05 (§9.1, §9.6, §9.8, §9.9, §9.10). Same toolchain except Node v24.18.0 — the box changed
 between sessions, and the counts below are re-measured rather than inherited from the first one.
+
+A third session, 2026-12-23, on the same branch at `144b841`→`9455699`, produced E-06 (§9.11), run
+with foundry `cast`/`anvil` 1.8.1 on Node v24.18.0; its harness spawns its own anvil on a free
+ephemeral port, so no run can reuse another's spent nonces.
 
 8.3 Attack families and their state
 
@@ -730,6 +735,8 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
   node --import tsx scripts/e02-signer-clock.mts  → 6/6 expectations, rc=0   [uses the database above]
   node --import tsx scripts/e03-double-settle.mts → 10/10 expectations, rc=0 [uses the database above]
   node --import tsx scripts/e05-encoder-boundary.mts → 9/9 expectations, rc=0 [cast + its own anvil]
+  node --import tsx scripts/e06-rlp-oracle.mts       → 239 rows, 0 failures, 3 divergences, rc=0
+                                [cast 1.8.1 + its own anvil on a free port]
   # inversion for C1: delete the three `IS NOT NULL` lines from 017, then
   npx vitest run tests/security/decisions.test.ts -t 'a ticket that names a chain'
                                 → 3 failed | 3 passed            (restore → 21 passed)
@@ -908,6 +915,65 @@ pipeline to watch where it stops.
 
 
 --------------------------------------------------------------------------------
+9.11 E-06 — RLP long-form boundaries against an independent oracle
+--------------------------------------------------------------------------------
+
+C12's defect was in the *oracle*, not the code: the long-form header formula (`0x80+56+n` → `b9`
+where `b8` is right) lived in the independent checker, and its control only exercised the
+short-form branch — so `construct.test.ts` stayed green while the checker itself was wrong
+(`ari.SESSION.2026-10-25.md:558`). E-06 makes that class of luck unrepeatable in both directions.
+`scripts/e06-rlp-oracle.mts`, **239 rows, 0 failures, 3 recorded divergences, rc=0**:
+
+  - **Writer (129 rows).** An encoder written from the spec — `offset+55+lenOfLen`, minimal
+    quantities, single byte ≤ 0x7f — not imported from Ari, reproduces `cast mktx`'s envelope
+    **byte-for-byte across 21 configs**; its unsigned payload equals `constructEip1559Payload`'s
+    bytes in all 10 runnable configs (9 configs are N/A because Ari has no contract-creation
+    writer — `EvmSigningRequest.to` is required — and 2 legacy because Ari constructs EIP-1559
+    only); alloy recovers our address from a signature over those bytes in 20/20 runnable configs
+    (1 tool limit, below). A union row asserts **all 11 required RLP branches** were exercised —
+    the run fails if any is missing, and it caught its own bookkeeping bug on first execution
+    (`str:long1`, `str:long2`, `qty:high` missing because the coverage set was cleared *after*
+    the fields were encoded).
+  - **Inversions (36 rows).** The 2026-10-25 buggy header is re-run deliberately: `E==B` fails
+    18/18 — the control discriminates the historical bug — and a one-field change flips the
+    recovered signer 18/18.
+  - **Reader (68 rows).** 32 mutations plus the control, expectations written down *before*
+    running: truncation, trailing bytes, non-canonical zeros, long-form-for-short at string,
+    quantity and list level, type-byte flips, empty buffer. All 33 Ari verdicts and all 30
+    runnable alloy verdicts match the pre-written expectations (3 payload-level mutations are
+    recorded as not run — alloy refuses unsigned input); both field-agreement rows pass.
+  - **Node (6 rows).** Constructed EIP-1559, legacy and second-signer envelopes mine with status
+    `0x1`; a zero-padded header is refused at decode (`-32602 Failed to decode`); the `list:long2`
+    envelope (65 533-byte CALL) is accepted and mined — that branch's reader question, because
+    `cast decode-transaction` cannot be argv-fed that far.
+
+**The three divergences, all in Ari's stricter direction.** Trailing bytes after a valid envelope:
+alloy accepts them and recovers the same signer, and — the run's one refuted prediction, dated in
+row rather than restated — **anvil pools and mines the very bytes Ari refuses**
+(`MALFORMED_BYTES`). Ari is stricter than both readers at this boundary. For digest binding that
+is the safe direction: Ari never signs bytes it would refuse to read. It is now a measured fact
+that the network would have accepted them.
+
+**The oracle limitation, stated.** `cast`, `anvil` and alloy's decoder are one implementation
+family; "independent" means independent of Ari (the harness encoder is separate code, byte-equal
+to the oracle; the node is a separate implementation of the reader), not a second RLP library.
+`cast decode-transaction` takes a single argv argument, capped near 131 071 chars on this kernel
+(`@file` unsupported), so the 131 262-char create envelope's signer-recovery row is recorded as a
+tool limit rather than passed over. Eight script errors produced wrong answers that looked like
+results before the green run — a wrong fragment expectation (55-byte data is *short* form `b7`),
+a missing `--legacy` flag comparing two different transactions as one, a control carrying the
+wrong nonce expectation, an unpolled receipt where `pending` satisfied a failure test, a leaked
+anvil whose spent nonces poisoned the next run (fixed by binding each run to a free port), a
+legacy signing preimage missing `[chainId, 0, 0]`, EIP-3860's initcode limit answered by a CALL
+instead of a CREATE, and the coverage-clear order above. All eight are recorded in
+`experiments/RESULTS.md` with the direction each wrong answer pointed.
+
+Limits. 32 chosen mutations, not a differential fuzz. anvil 1.8.1, not a mainnet client (the
+public-gateway measurements [2026-09-29] are why). Trailing-byte acceptance is one observed
+behaviour of one node, not a claim about every client.
+
+
+--------------------------------------------------------------------------------
 10. DISCUSSION
 --------------------------------------------------------------------------------
 
@@ -994,7 +1060,11 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             duplicate delivery, and the cap holds at `ari_app` with
                                             RLS (E-03, §9.9 — measured by script with the advisory
                                             lock both removed and present; the suite's own gate still
-                                            runs as owner, stated rather than glossed).
+                                            runs as owner, stated rather than glossed);
+                                            the RLP encoder and reader at every long-form boundary
+                                            (E-06, §9.11 — 239 rows against foundry's cast/anvil,
+                                            spec-written harness byte-equal to the oracle, and the
+                                            historical oracle bug re-inverted 18/18).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's

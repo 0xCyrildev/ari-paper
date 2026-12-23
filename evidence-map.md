@@ -80,7 +80,7 @@ is a pointer.
 | C9 | Caller-supplied clock affecting expiry; retired credentials authenticating | historical, fixed 2026-10-24 | DB-written `revoked_at`/`expires_at`, SQL verdicts | `tests/security/identity.test.ts` | RECORDED — E-08 re-checks the current source, not the story |
 | C10 | Unscoped `count(*)` in a cross-suite assertion | historical | scope by `org_id` | see B-8 thread rule | RECORDED — E-09 greps the current suite for surviving unscoped counts (see D-6) |
 | C11 | 68-byte calldata above 2^256 | historical (`a81111f`) | `encodeTransfer` throws; `VALUE_NOT_UINT256` added | `packages/simulation/test/encoding.test.ts` + **E-05 re-derived the boundary 2026-12-22** (14-point sweep in both encoders, `cast` oracle at all 7 accepted points, mechanical proof, `anvil` at the node) — 9/9, rc=0 | RECORDED, RE-DERIVED (E-05) |
-| C12 | RLP long-form off-by-one, in the *oracle*, not the code | historical | n/a | `construct.test.ts` | RECORDED — E-06 |
+| C12 | RLP long-form off-by-one, in the *oracle*, not the code | historical | n/a | `construct.test.ts` | **E-06 DONE 2026-12-23** — 239/239, rc=0; harness encoder (spec-written) byte-equal to `cast` across all 11 RLP branches, 18/18 inversions of the buggy header fail, 33+30 reader verdicts match pre-written expectations, 3 divergences recorded (all Ari-stricter: cast and anvil accept trailing bytes Ari refuses) | RECORDED, RE-RUN (E-06) |
 
 ## D. Open questions the paper must answer with a measurement, not a citation
 
