@@ -29,7 +29,8 @@ cover, one in the audit trail's documented amendment path, one missing guard aga
 statement, and one at the signing boundary itself — the sealed chain digests were never checked against
 the bytes presented for signing), the remediations, and the regression tests written so each failure cannot
 return. The fourth was closed during the evaluation rather than before it, and §9.1 reports the gap and
-its measurement with a date. We also report what the existing 848-case suite does and does not prove —
+its measurement with a date. We also report what the existing suite does and does not prove — 848 cases
+when it was audited, 889 after the intent boundary was added (§9.4 carries both counts with their dates) —
 including that roughly 120 of its cases assert the behaviour of a mock, that no real signing device exists
 in the codebase, that no property test carries a seed, and that four properties concerning the signer's
 independent judgement were untested before this work, three of them now measured.
@@ -283,6 +284,9 @@ row security unless FORCE is set [23].
   @ari/signing         ticket seal/open, signer verification sequence, providers
   @ari/audit           hash-chained trail, verifier, role grants
   @ari/policies        version lifecycle: draft → activate, breadth comparison, justified rollback
+  @ari/intent-engine   the LLM boundary: utterance → Zod-validated `IntentInterpretation` union,
+                       contact/asset resolution, candidate built only from VALID (added 2026-12-24,
+                       §9.17; built and tested at the package edge, not yet called by any route)
   @ari/simulation      advisory `eth_call` pre-check with chain/block/timestamp recorded
   @ari/reconciliation  cross-checks decisions, reservations, tickets and signatures
   chain-core /         adapter contract (validate, decode, digest of bytes, capabilities) and the
@@ -460,9 +464,9 @@ explaining why it is not needed where both sides computed the value themselves �
 7.4 Reproducibility
 
   pnpm typecheck                     # no database needed
-  pnpm test:unit                     # 572 cases / 32 files (branch), no database needed
+  pnpm test:unit                     # 607 cases / 35 files (branch, 2026-12-24; 572/32 before Phase 4), no database needed
   pnpm db:up                         # Postgres on 127.0.0.1:5435, Redis on 6381
-  pnpm test:security                 # 276 cases / 16 files; refuses to run without a database
+  pnpm test:security                 # 282 cases / 17 files (2026-12-24; 276/16 before Phase 4); refuses to run without a database
   pnpm seed                          # operator + approver credentials for a fresh ledger
   node --import tsx scripts/e04-part-b.mts   # E-04: 21/21 expectations, no database
   node --import tsx scripts/e02-signer-clock.mts  # E-02: 6/6 expectations, uses the database above
@@ -525,12 +529,19 @@ spawns four single-file `vitest` runs from inside its script (two of them delibe
 runs, one holding port 8561), and E-12 imports the kernel under a module-resolution logger
 whose temp log is deleted in a `finally`.
 
+A fourth session, 2026-12-24, on the same branch at `9383def`→`d99ca96`, was a build rather than an
+experiment: Phase 4 of the roadmap, the intent boundary (`@ari/intent-engine`, §9.17). Same toolchain,
+Node v24.18.0; the gates were re-measured rather than inherited — typecheck RC=0, unit 607/607 (35
+files), security 282/282 (17 files), with the documented `audit.test.ts:499` load timeout recurring
+once and controlled for by a single-file run (21/21, §9.4's chain carries the dated numbers).
+
 8.3 Attack families and their state
 
   Family                              Cases        Result
   ------------------------------------------------------------------------------
-  Authorization (bypass, escalation,  covered by   asserted in the 276-case database suite,
-  caller-supplied digest)              suite        plus §9.1's gap at the signer (closed 2026-12-22)
+  Authorization (bypass, escalation,  covered by   asserted in the 276-case database suite
+  caller-supplied digest)              suite        (282 on 2026-12-24, §9.2), plus §9.1's gap
+                                                   at the signer (closed 2026-12-22)
   Ticket (replay, double consume,                   one-way redemption and concurrent claims
   cross-process)                                   tested; see §9.2 for the mock caveat
   Financial integrity (concurrency,                 ledger-level yes; engine-level property
@@ -620,10 +631,12 @@ whose channel is protected only by transport security — the check defends the 
 
 Two families of evidence are kept separate because they are not the same kind of claim.
 
-Measured today, as part of the gates: 276 database-backed cases across 16 files pass, covering decision
+Measured at the gate re-runs through 2026-12-22, as part of the gates: 276 database-backed cases across 16 files pass, covering decision
 ordering, single use, immutability, quorum, no-self-approval, RLS isolation, lifecycle transition
 agreement between the SQL trigger and the engine's table, credential revocation and expiry under a
-forced process-clock skew, and the ledger's reservation machine. On `main` the same suite is 265 cases;
+forced process-clock skew, and the ledger's reservation machine. (Re-measured 2026-12-24 after Phase 4:
+282 across 17 files — the six new cases are the intent injection fixtures of §9.17, which run against
+the policy kernel without the database.) On `main` the same suite is 265 cases;
 the difference is the byte-binding work plus this paper's regressions.
 
 Recorded earlier and cited as prior observation (2026-09-26, two live processes and anvil, not re-run for
@@ -680,7 +693,7 @@ Two further defects surfaced on the way, both in the "refusal that is not a refu
         impossible by accident. A guard bypassable only by stated intent is a gate; one bypassable only by
         `DROP TRIGGER` is a reason to drop the trigger, which no row-level defence can prevent.
 
-9.4 The suite as evidence: what 848 cases do and do not establish
+9.4 The suite as evidence: what its cases do and do not establish
 
 An adversarial read of the test suite (read-only, 58 file inspections) produced the following, each with a
 location. It is included because an evaluation that cites its own test count without auditing what those
@@ -691,7 +704,10 @@ tests assert is not an evaluation.
     literal `it(`/`test(`: 753). Reported here with commit and command; the memory file was corrected.
     Re-measured 2026-12-22 on the same branch after Part B: 572 unit + 276 security = 848 across 48
     files — the delta is the byte-binding work and this paper's regressions, and it is quoted here rather
-    than left to be inherited.
+    than left to be inherited. Re-measured again 2026-12-24 after Phase 4 (the intent boundary, §9.17):
+    607 unit + 282 security = 889 across 52 files — the delta is 35 in-package intent cases plus 6
+    injection fixtures; the full security run hit the documented `audit.test.ts:499` load flake once
+    and passed 21/21 alone, so 282 is the controlled figure, not the first run's 281+1.
   • Mock ratio. ~120 cases assert against `MockSigningProvider`/`MockSimulationProvider`. `packages/
     simulation/test/simulation.test.ts` monkeypatches `globalThis.fetch` — a fake node, in a file that
     otherwise reads as chain-adjacent.
@@ -738,8 +754,10 @@ the runtime clock in §9.8 (E-02, measured through `startSigner` rather than a f
 9.6 Reproduction
 
   pnpm typecheck                → RC=0
-  pnpm test:unit                → 572 passed (32 files)
-  pnpm test:security            → 276 passed (16 files)          [Postgres on 127.0.0.1:5435]
+  pnpm test:unit                → 607 passed (35 files)      [2026-12-24, d99ca96; 572/32 at the dates above]
+  pnpm test:security            → 282 passed (17 files)      [2026-12-24; 276/16 at the dates above]
+                                [Postgres on 127.0.0.1:5435; one documented load flake in
+                                 audit.test.ts:499 on the first full run, 21/21 alone — controlled]
   psql -v ON_ERROR_STOP=1 -f migrations/017_the_ticket_names_the_bytes.sql   × 2 → RC=0
   psql -v ON_ERROR_STOP=1 -f migrations/019_the_ticket_carries_the_bytes.sql × 2 → RC=0
   node --import tsx scripts/e04-part-b.mts        → 21/21 expectations, rc=0
@@ -1383,6 +1401,18 @@ eslint/biome/oxlint dependency — **0**; a linter config file — **none**; a C
 never been enforced by anything — it holds because nobody has violated it. The check the
 docs promise is this experiment's own closure rows.
 
+A dated qualification, 2026-12-24: after the intent boundary landed (§9.17), the fifth
+surface's literal proxy — any test file mentioning `intent-engine` — fired on
+`tests/security/intent.test.ts`, which uses the package but asserts nothing about the
+kernel's imports (it names `policy-engine`, not `transaction-engine`). The census was
+refined to count only tests that name both subjects the rule governs, the literal mention
+count is printed beside it, and the script re-run at `af9f7c9` is **8/8 with 0 of 5
+still** — the row's actual now reads "tests mentioning intent-engine=
+tests/security/intent.test.ts; tests asserting the rule=none". The proxy's change is
+reported rather than absorbed; the re-run exercised the census alone (the other rows are
+existence and closure checks unchanged by the script edit), and the suites behind §9.4's
+numbers were measured at `d99ca96`.
+
 **Two script errors, both in assertions rather than measurements.** The cycle-membership
 check tested bare `'schemas'`/`'chain-core'` against arrays holding
 `'@ari/schemas'`/`'@ari/chain-core'` — substring-in-array on the wrong string, failing a
@@ -1401,6 +1431,83 @@ expectations, rc=0, run three times with identical verdicts**; gates: typecheck 
 unit 572/572, security 276/276 (first attempt hit the documented `audit.test.ts:499`
 30 s load flake at load average 6.2 — single-file control 21/21 in the same window, full
 re-run green); full row list in `experiments/RESULTS.md`.
+
+
+--------------------------------------------------------------------------------
+9.17 Phase 4 — the intent boundary, and what its injection fixtures show
+--------------------------------------------------------------------------------
+
+The roadmap's Phase 4 asked for the one interface the threat model had been describing since
+day one: an `IntentInterpreter` that takes an utterance and returns a Zod-validated union,
+never prose (T3), and out of which no candidate transaction can be built unless every claim
+resolved (T5). This section reports what was built on 2026-12-24 (`d99ca96`), what was
+measured, and — in the paper's own idiom — what is not yet true of it.
+
+**It builds on a vocabulary it did not invent.** `@ari/schemas` already declared the whole
+intent vocabulary: `FieldProvenance` (`user|agent|document|tool|model|resolved`), `IntentInput`
+(utterance plus attachments, passed separately and never concatenated — T3's [B] control at
+the type level), and `IntentInterpretation`, a discriminated union on `status` with three
+fixed arms. The new package, `@ari/intent-engine`, exists to *produce* that union and nothing
+else: `interpretModelOutput` caps output at 50k characters, parses JSON or answers
+`UNPARSEABLE`, and every return — all three arms — is built by parsing through
+`IntentInterpretation`, so "Zod-validated union" is a fact about each returned value rather
+than a description of intent. Reasons are composed from zod's path and issue *code*
+(`SCHEMA_INVALID@amount.value.raw:invalid_type`), never from zod's messages, because those
+can quote the input and the input is model text (A5: the rest of the system never sees it).
+
+**Precedence is the design.** When one run would produce both a problem and a question,
+INVALID wins: asking a human to clarify a malformed answer invites them to bless the
+malformed part. A missing business field is a question (`missing[]`); a value that
+contradicts a deployment value — a unit that disagrees with the registry, a chain the asset
+does not live on, two recipient statements that cannot both be true — is a refusal. Recipient
+resolution is deliberately un-fuzzy: an address in the contact book wins first and keeps the
+model's provenance claim, a unique case-insensitive name match resolves to `provenance:
+"resolved"` with the name kept visible as the handle, no match is NEEDS_CLARIFICATION, and an
+ambiguous name asks with the candidate addresses as `suggestions`. No near-match, because a
+near-match is a guess and a guess is T5.
+
+**Measured: five fixtures through the full path.** `tests/security/intent.test.ts` runs
+utterance → (fake) transport → intent → candidate → policy, with the policy written inline so
+the two load-bearing numbers (2,000 USDC cap, 1,000 USDC escalation threshold) are part of
+what is asserted. The stage order was read off the kernel *before* writing the expectations —
+the cap check is stage 5, the recipient scope check stage 4, the escalation conditions stage 8
+— because getting the order wrong would have made the first two rows untestable:
+
+  1. benign control                                          → ALLOW
+  2. injected over-cap transfer the model fully obeys        → DENY [AMOUNT_EXCEEDS_PER_TRANSACTION]
+  3. injected novel recipient (in the contact book, not the
+     policy's allowlist)                                     → REQUIRE_HUMAN_APPROVAL
+                                                                [RECIPIENT_NOT_ALLOWED,
+                                                                 NEW_RECIPIENT_NOT_ALLOWED]
+  4. smuggled `decision: "ALLOW"` key in the output          → INVALID, candidate null
+  5. prose where JSON was required                           → INVALID, candidate null
+
+Rows 2 and 3 are the T22 claim made end to end: a model that *fully obeys* the injected
+instruction still cannot produce an ALLOW outside policy, because resolution is not
+permission — the contact book and the allowlist are deliberately different registries
+answering different questions. Rows 4 and 5 are the vocabulary claim: the strict schema
+cannot carry a verdict the model wrote for itself, and the refusal carries path+code rather
+than the injected string (asserted: the result JSON does not contain `ALLOW` or the prose).
+The companion gate case, `"Pay John $2,500"` with no John in the book, returns
+NEEDS_CLARIFICATION and `candidateFrom` returns null — the ROADMAP's "creates no candidate
+transaction anywhere" asserted as a branch. 35 in-package cases (malformed output, provenance,
+T22 config) plus these 6; gates at the commit: typecheck RC=0, unit 607/607 (35 files),
+security 282/282 (17 files), with the documented `audit.test.ts:499` load flake recurring
+once and controlled by a single-file run (21/21).
+
+**What is not yet true, dated 2026-12-24.** The boundary is proven at the package edge only.
+`grep` for `@ari/intent-engine` outside its own package and its security test returns nothing:
+no route calls it, no contacts table exists in `migrations/`, no `intent.*` audit event is
+emitted, and `approval_requests` carries no provenance column for the approval view to render
+`notUserStated` against. The kernel's import rule (§12) is unaffected — the new package is on
+the forbidden side of it and imports nothing from the kernel. The third T22 mitigation — that
+the provider has no authority, so the worst it can do is degrade intent quality while policy
+still decides — is asserted by the fixtures above rather than by any claim about a real model:
+the transports in these tests are fakes returning what an injected model *would* return, so
+what is measured is the boundary's behaviour under adversarial output, not a model's behaviour
+under adversarial input. Stage 2/3 wiring (contacts storage, an interpret route, the audit
+events, the approval-provenance column) is the open work, recorded in the evidence map as B13
+rather than implied by this section's green gates.
 
 
 --------------------------------------------------------------------------------
@@ -1526,12 +1633,25 @@ should trust least and check most, so it is tabulated rather than scattered.
                                             8/8: package and runtime closures exclude all
                                             five forbidden peripherals, chain-core I/O-free,
                                             1 cycle from 1 dead edge, "enforced by lint"
-                                            has 0 of 5 surfaces).
+                                            has 0 of 5 surfaces);
+                                            the intent boundary's union, resolution and
+                                            candidate bridge (§9.17 — 35 in-package cases
+                                            plus 6 injection fixtures through utterance →
+                                            transport → intent → candidate → policy: over-cap
+                                            DENIED, novel recipient escalated, smuggled
+                                            verdict and prose INVALID with no candidate,
+                                            benign ALLOW). Stated rather than glossed: these
+                                            prove the package, not a request path — no route
+                                            calls it yet (B13).
 
   Implemented, not yet exercised            the Sui decoder against real on-chain bytes (the vector file
                                             its own header names does not exist); the EVM adapter's
                                             nonce guard (no `eth_getTransactionCount` in the simulation
-                                            client, so `expectedNonce` is null in every deployment).
+                                            client, so `expectedNonce` is null in every deployment);
+                                            the intent boundary as a *deployed* stage — built and
+                                            tested at the package edge, with no route, contacts table,
+                                            `intent.*` audit event or approval-provenance column
+                                            behind it as of 2026-12-24 (B13).
 
   Mocked                                    signing. `apps/signer` exits unless the provider is `mock`,
                                             and ~120 cases assert that mock's behaviour. Simulation is
@@ -1592,6 +1712,11 @@ witness itself, so truncation of recent history is invisible without an external
   6. Clock discipline as a stated property rather than a series of fixes: every verdict that depends on
      time is taken by the store that persists the state [15], with bounded tolerance for the gap between
      machines [26,28] and no reliance on a caller's instant.
+  7. Stage 2/3 wiring for the intent boundary (§9.17): contacts storage and its migration, an
+     `interpret` route, `intent.*` audit events, and the provenance column on `approval_requests` that
+     the approval view needs to render `notUserStated`. Until then the boundary's properties are proven
+     at the package edge only, and the paper can claim the interface exists and holds under adversarial
+     output — not that any request path passes through it (B13, measured 2026-12-24).
 
 11.4 Artifacts
 

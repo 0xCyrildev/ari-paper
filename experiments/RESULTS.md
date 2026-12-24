@@ -24,7 +24,7 @@ changed between sessions).
 | E-09 | Unscoped row counts no longer hide behind history | **DONE 2026-12-23 — 11/11, rc=0, run twice with identical verdicts; committed `3b2be6f`, pushed** |
 | E-10 | The 12 skipped tests: what they skip, and whether anything is silently unproven | **DONE 2026-12-23 — 9/9, rc=0, run twice with identical verdicts; committed `5aa5365`, pushed** |
 | E-11 | Audit chain detects a deleted contiguous run | **DONE 2026-11-01 — cases a/b/e PASS, case (b) the stated ceiling** |
-| E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | **DONE 2026-12-23 — 8/8, rc=0, run three times with identical verdicts; committed `9383def`, pushed** |
+| E-12 | Cost of the `chain-core ↔ schemas` cycle on the kernel's import rules | **DONE 2026-12-23 — 8/8, rc=0, run three times with identical verdicts; committed `9383def`, pushed. RE-RUN 2026-12-24 after Phase 4: surface-5's literal proxy (any test mentioning `intent-engine`) fired on `tests/security/intent.test.ts`, a behavioral test that names `policy-engine` but not `transaction-engine`; proxy refined to count only tests naming both kernel roots, literal count printed beside it — 8/8, still 0/5; committed `af9f7c9`, pushed** |
 
 ---
 
